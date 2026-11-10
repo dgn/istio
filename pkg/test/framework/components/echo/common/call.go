@@ -126,6 +126,7 @@ func newForwardRequest(opts echo.CallOptions) *proto.ForwardEchoRequest {
 	return &proto.ForwardEchoRequest{
 		Url:                     getTargetURL(opts),
 		Count:                   int32(opts.Count),
+		Qps:                     int32(opts.Qps),
 		Headers:                 common.HTTPToProtoHeaders(opts.HTTP.Headers),
 		TimeoutMicros:           common.DurationToMicros(opts.Timeout),
 		Message:                 opts.Message,

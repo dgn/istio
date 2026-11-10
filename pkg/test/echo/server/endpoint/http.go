@@ -306,7 +306,8 @@ func (h *httpHandler) echo(w http.ResponseWriter, r *http.Request, id uuid.UUID)
 
 	// If the request has form ?delay=[:duration] wait for duration
 	// For example, ?delay=10s will cause the response to wait 10s before responding
-	if err := delayResponse(r); err != nil {
+	// Add &delayVersion=v1 to restrict the delay to servers of that version.
+	if err := delayResponse(r, h.Version); err != nil {
 		writeError(&body, "error delaying response error: "+err.Error())
 	}
 
@@ -419,9 +420,13 @@ func (h *httpHandler) addResponsePayload(r *http.Request, body *bytes.Buffer) {
 	}
 }
 
-func delayResponse(request *http.Request) error {
+func delayResponse(request *http.Request, version string) error {
 	d := request.FormValue("delay")
 	if len(d) == 0 {
+		return nil
+	}
+	// If the request has form ?delayVersion=v1, only the server with that version delays.
+	if dv := request.FormValue("delayVersion"); dv != "" && dv != version {
 		return nil
 	}
 

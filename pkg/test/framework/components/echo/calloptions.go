@@ -151,6 +151,11 @@ type CallOptions struct {
 	// the numWorkloads * DefaultCallsPerWorkload. Otherwise, defaults to 1.
 	Count int
 
+	// Qps limits the number of requests started per second. By default, the requests of one call are
+	// sent concurrently; a low Qps (with a fast server) makes them effectively sequential, so the order
+	// of the responses is the order the requests were sent in.
+	Qps int
+
 	// Timeout used for each individual request. Must be > 0, otherwise 5 seconds is used.
 	Timeout time.Duration
 
