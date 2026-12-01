@@ -6,7 +6,7 @@ the `krt` helpers they call.
 
 **Method / trust level.** Every line quoted below was re-read directly out of the working tree in
 this pass (`awk`/`grep` dumps of the file contents at the stated line numbers), at
-`d8acee3138`. An earlier draft of this report was produced from notes that turned out to be
+`395d811050` on `master`. An earlier draft of this report was produced from notes that turned out to be
 partly fabricated — a helper and a file that do not exist in this checkout, and a
 `SecretAllowed` signature that does not match the code — and the automated review caught it. That
 draft is gone; nothing below is carried over from it. Each finding cites the call chain that makes
@@ -117,10 +117,12 @@ order. One invalid port in the Service means:
    the Gateway's; until an admin deletes it, every subsequent change to the Gateway — and to every
    other ListenerSet attached to it — is blocked behind the same failing patch.
 
-That inverts the isolation the ListenerSet feature is built on: `gateway/gateway_collection.go` goes
-out of its way to keep one bad ListenerSet from affecting others (status goes on the ListenerSet, not
-the parent). The provisioning path has no such isolation — an invalid child resource breaks its
-parent, and the tenant who created it cannot fix the parent, or undo it themselves without an admin.
+That inverts the isolation the ListenerSet feature is built on. The data-plane collector goes out of
+its way to report every ListenerSet failure **on the ListenerSet** and keep going —
+`gateway/gateway_collection.go:98-150` returns a status for the child object (`ReportUnsupportedListenerSet`,
+`ReportNotAllowedListenerSet`, `ReportListenerSetStatus`) rather than failing the parent. The
+provisioning path has no such isolation: an invalid child resource breaks its parent, and the tenant
+who created it cannot fix the parent, or even undo it themselves without an admin.
 Any namespace that may attach ListenerSets (`spec.allowedListeners`, see below) can wedge a shared
 gateway.
 
@@ -232,10 +234,10 @@ down, not just that Gateway.
 **Reachability, stated honestly:** the Gateway API CRD defaults `tls.mode` to `Terminate`, so an
 object written through a current CRD cannot arrive with `Mode == nil`. Structural-schema defaults
 are applied on write, though, not on read: an object persisted before that default existed keeps
-`mode` unset in etcd, and older/custom CRDs (including the `x-k8s.io` ListenerSet variants this
-controller also reads) are not guaranteed to carry it. So this is panic-hardening against a stale or
-non-conformant object, not a confirmed live crash. Given the cost — a whole control plane — matching
-the other five call sites is worth it.
+`mode` unset in etcd, and a cluster whose CRDs were installed or upgraded out-of-band is not
+guaranteed otherwise. So this is panic-hardening against a stale or non-conformant object, not a
+confirmed live crash. Given the cost — a whole control plane — matching the other five call sites is
+worth it.
 
 **Fix:** `ptr.OrEmpty(l.TLS.Mode) != k8s.TLSModeTerminate` / `== k8s.TLSModePassthrough`; better, one
 `tlsMode(l.TLS) k8s.TLSModeType` helper for all six sites.
@@ -311,12 +313,11 @@ Stated only for what I re-read in this pass, so the coverage is auditable:
 
 ## Not audited
 
-`inferencepool_collection.go`, `referencegrant_collection.go`, `listener_conflict*.go` beyond the
-port/allow-listens call sites above, `status.go`, `conditions.go` (its `mergeConditionStatuses`
-logic was reviewed in an earlier pass whose notes I no longer trust), everything under
-`pilot/pkg/config/kube/agentgateway/`, and the `route_collections.go` merging collectors. Also
-un-audited here: `pkg/kube/krt` itself, apart from `fetch.go`/`collection.go` where the findings above
-depend on them.
+`gateway/inferencepool_collection.go`, `gateway/backend_policies.go`, `gateway/conditions.go`,
+`gateway/supported_features.go`, `gateway/controller.go` beyond `SecretAllowed` and `HasSynced`,
+`gatewaycommon/context.go` and `gatewaycommon/classinfo.go`, and everything under
+`pilot/pkg/config/kube/agentgateway/` beyond the three lines cited above. Also un-audited here:
+`pkg/kube/krt` itself, apart from `fetch.go`/`collection.go` where the findings above depend on them.
 
 Suggested next step, if this is to go further: findings 1 and 2 are each a ~10-line patch plus a
 test, and both are worth a quick upstream check for whether they are already known before
