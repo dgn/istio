@@ -10,30 +10,52 @@ this pass (`awk`/`grep` dumps of the file contents at the stated line numbers), 
 partly fabricated — a helper and a file that do not exist in this checkout, and a
 `SecretAllowed` signature that does not match the code — and the automated review caught it. That
 draft is gone; nothing below is carried over from it. Each finding cites the call chain that makes
-it reachable. **Nothing here was executed — there is no test run or reproduction behind these
-claims**, so the failure modes are argued from the code, not observed.
+it reachable. A second pass, with network access to the pinned dependencies, changed the status of
+three findings, so evidence is split by kind:
+
+- **read** — every quoted line in this tree, plus the sources the findings lean on that the sandbox
+  could not reach before: `sigs.k8s.io/gateway-api v1.7.0` (Go types *and* the generated CRDs under
+  `config/crd/experimental/`), `k8s.io/apimachinery v0.37.1`, and Kubernetes `release-1.33`
+  `pkg/apis/core/validation/validation.go`.
+- **executed** — `extractServicePorts`, `uniquePortName` and `sanitizeListenerNameForPort` copied
+  verbatim from `deploymentcontroller.go:906-986` into a standalone harness (type names and
+  `istio.io/istio/pkg/slices` substituted; the real package does not link here — istio's module graph
+  does not fit on this disk) and run against the inputs quoted in findings 1 and 4. The harness is
+  scratch, not part of this repo.
+- **still not executed** — no istio test binary, no API server. Every "the API server rejects X" step
+  below is the validator read at source, not a cluster that reproduced it.
 
 | # | Severity | Where | Summary |
 |---|----------|-------|---------|
-| 1 | **High** | `gatewaycommon/deploymentcontroller.go:407` → `:927` | A ListenerSet listener with no `port` puts `port: 0` in the managed gateway's Service; the Service patch is rejected and provisioning for that Gateway wedges permanently |
+| 1 | **High** | `gatewaycommon/deploymentcontroller.go:407` → `:906-953` | One bad port aborts the managed gateway's whole Service and provisioning silently stalls. 1a: a ListenerSet listener with no `port` → `port: 0` (blocked by the v1.7.0 CRD; reachable under CRD skew). 1b: a listener on `15021` duplicates the status port → duplicate `(TCP,15021)` — **reachable today** from a namespaced Gateway |
 | 2 | **Medium** | `gateway/conversion.go:2450-2488` | Index/count mix-up makes a TLS listener silently drop the one valid certificate, and the error is swallowed so status reports the listener healthy |
 | 3 | **Medium** | `gateway/conversion.go:1902,1905` | `*l.TLS.Mode` dereferenced without a nil check in a `krt` collection; every other site in the repo nil-checks it |
-| 4 | **Low** | `gatewaycommon/gatewayclass.go:95-104` | The "a conflict is not really an error" branch returns the conflict anyway |
+| 4 | **Low** | `gatewaycommon/deploymentcontroller.go:961-975` | `uniquePortName` has an unguarded negative slice bound — kept safe only by CRD name validation, which nothing nearby mentions |
+| 5 | **Low** | `gatewaycommon/gatewayclass.go:95-104` | The "a conflict is not really an error" branch keys on the wrong error predicate and returns the error anyway |
 
 ---
 
-## 1. A port-less ListenerSet listener wedges gateway provisioning — **High**
+## 1. A listener that collides with the managed Service's ports wedges gateway provisioning — **High**
 
 **Where**
 - `pilot/pkg/config/kube/gatewaycommon/deploymentcontroller.go:397-411, 425`
-- `pilot/pkg/config/kube/gatewaycommon/deploymentcontroller.go:926-943` (`extractServicePorts`)
+- `pilot/pkg/config/kube/gatewaycommon/deploymentcontroller.go:906-953` (`extractServicePorts`)
 - `pilot/pkg/config/kube/gatewaycommon/gateway_utils.go:139-157`
 - `manifests/charts/istio-control/istio-discovery/files/kube-gateway.yaml:346-354`
+- rejection side: `sigs.k8s.io/gateway-api v1.7.0` ListenerSet/Gateway CRDs, and Kubernetes'
+  `ValidateService` (`pkg/apis/core/validation/validation.go`)
 
-**The chain**
+**Two ways in, one sink.** Both end at the same place: `extractServicePorts` emits whatever port it
+is handed, and a single invalid Service port aborts the whole rendered object — (1a) a ListenerSet
+listener whose `port` was never set arrives as `port: 0`; (1b) a listener on the chart's own
+health-check port `15021` is emitted next to the hardcoded status port. The failure behaviour after
+the rejection is identical and is described once. **1b is reachable with the CRDs this tree pins;
+1a is not** — see "what the CRD does and does not stop" below, which is where I had this backwards.
 
-`ListenerEntry.Port` is optional: HTTP/HTTPS listeners may omit it. The helper that encodes that
-rule is `ListenerEntryPortNumber`:
+**The chain (1a)**
+
+`ListenerEntry.Port` is a Go value type, so a listener decoded without one reads as `0`, and istiod
+has a helper that treats `0` as "unset". That helper is `ListenerEntryPortNumber`:
 
 ```go
 // gateway_utils.go:146-157
@@ -47,7 +69,8 @@ func ListenerEntryPortNumber(l gatewayv1.ListenerEntry) (gatewayv1.PortNumber, e
 }
 ```
 
-Everything that consumes a ListenerSet listener calls it — the kube-gateway data plane
+Everything that consumes a ListenerSet listener *except the provisioning path* calls it — the
+kube-gateway data plane
 (`gateway/gateway_collection.go:162`), the agentgateway data plane
 (`agentgateway/gateway_collection.go:266`), and conflict detection
 (`gatewaycommon/listener_conflict.go:158`) — and the data plane reports the failure properly
@@ -84,9 +107,10 @@ for i, l := range allListeners {
     port: {{ $val.Port }}          # -> port: 0
 ```
 
-`0` is not in `portNums` (seeded only with `15021` at line 915), so it is emitted verbatim, and the
-API server rejects `port: 0` — `apply()` then fails and the caller aborts the whole document set on
-the first error:
+`portNums` is created empty at `:915` — the `status-port`/`15021` entry is appended to `svcPorts` at
+`:909-914` but never inserted into the set — so nothing filters `0` and it is emitted verbatim. The
+API server rejects `port: 0`, `apply()` fails, and the caller aborts the whole document set on the
+first error:
 
 ```go
 // deploymentcontroller.go:462-466
@@ -97,25 +121,119 @@ for _, t := range rendered {
 }
 ```
 
-`Reconcile` propagates that to the workqueue, so it retries forever.
+**How the failure behaves.** `Reconcile` propagates the error to a *bounded* queue:
+
+```go
+// deploymentcontroller.go:162-164
+dc.queue = controllers.NewQueue("gateway deployment",
+    controllers.WithReconciler(dc.Reconcile),
+    controllers.WithMaxAttempts(5))
+```
+
+```go
+// pkg/kube/controllers/queue.go:183-194
+if err != nil {
+    retryCount := q.queue.NumRequeues(key) + 1
+    if retryCount < q.maxAttempts {
+        ...
+        q.queue.AddRateLimited(key)
+        return true
+    }
+    q.log.Errorf("error handling %v, and retry budget exceeded: %v", formatKey(key), err)
+}
+q.queue.Forget(key)
+```
+
+So the signature is five rate-limited attempts (default controller rate limiter: 5 ms base,
+doubling) — each one re-applying the ServiceAccount and Deployment before failing on the Service —
+then the key is dropped and `Forget` resets its counter. **This is a silent stall, not a retry
+loop**: after the burst nothing happens to that Gateway until an unrelated event re-queues it, and
+each such event (including any change to a ListenerSet attached to it, `:170-172`) burns another
+five attempts against the same rejection. Operationally that is worse than a loud loop: the only
+trace is one `retry budget exceeded` error line per burst, and this controller reports the failure
+nowhere else — it writes no conditions at all, its one status-subresource write being the
+controller-version annotation at `:773-781`.
 
 **Impact**
 
 `kube-gateway.yaml` renders ServiceAccount, Deployment, **Service**, HPA, PDB in one stream, in that
 order. One invalid port in the Service means:
 
-1. The Service is never updated — no `port: 0`, and no port for the listener either, since the
-   entry itself is the invalid one.
+1. The Service is never updated — not the invalid entry, and not any other port added in the same
+   change, because the whole object is rejected.
 2. For a port-less HTTP listener the two halves also disagree even if (1) were fixed by skipping the
    entry: the proxy listens on 80 (`ListenerEntryPortNumber`) while the Service publishes nothing on
    80, so the listener can never take traffic. One root cause, two failure modes.
-3. `apply` returns on the first failure, so the **HPA and PDB for that Gateway stop being reconciled
-   at all** and stay stale indefinitely.
-4. Every retry re-applies the ServiceAccount and Deployment — a permanent requeue loop patching two
-   live workloads and reloading the API server.
+3. `apply` returns on the first failure, so the **HPA and PDB for that Gateway are never applied**
+   and stay stale indefinitely.
+4. After the 5-attempt burst the key is dropped, so the Gateway is left silently out of date — and
+   nothing *from istiod* says so: this controller writes no conditions and has no event recorder, and
+   its workqueue is built with `MetricsProvider: nil` (`pkg/kube/controllers/queue.go:97`), so even
+   the client-go queue depth is not exported.
 5. Nothing self-heals. The invalid object is a *ListenerSet*, normally owned by a different team than
    the Gateway's; until an admin deletes it, every subsequent change to the Gateway — and to every
    other ListenerSet attached to it — is blocked behind the same failing patch.
+
+**What the CRD does and does not stop.** `ListenerEntry.Port` is `+required` at the API layer, so the
+`port: 0` case is mostly closed by validation, while the `15021` case is not closed at all:
+
+```yaml
+# sigs.k8s.io/gateway-api v1.7.0, config/crd/experimental/…_listenersets.yaml, listeners[]
+required:
+- name
+- port
+- protocol
+# on the port schema: format: int32, maximum: 65535, minimum: 1
+```
+
+A ListenerSet listener with no `port`, or with `port: 0`, is rejected before istiod sees it. On a
+cluster whose ListenerSet CRD matches the Go types, **1a cannot happen** — and `ListenerEntryPortNumber`
+exists for a state the schema no longer admits. It becomes reachable when the CRD and the types
+disagree: istiod does not install these CRDs (the comment at `deploymentcontroller.go:787` sends
+admins to `manifests/extras/listenerset.yaml`, a path that does not exist in this tree, so it arrives
+out of band), and an older or hand-edited CRD feeds istiod's typed client objects whose `Port` is 0.
+So 1a is a skew / defense-in-depth bug — still worth fixing, because istiod's own data plane already
+implements the correct rule and the provisioning path is the one consumer that ignores it — but it is
+not the tenant-reachable story I first wrote.
+
+**1b is the tenant-reachable one.** The status port is missing from `portNums` (`:915` creates an
+empty set; the `status-port`/`15021` entry goes only into `svcPorts`, `:909-914`), so the dedup at
+`:927` cannot see `15021` and a listener on it is emitted as a second Service port. Executed against
+the real `extractServicePorts` (see *Method*):
+
+```
+listener {name: mesh, port: 15021, protocol: TCP}
+  -> [status-port/15021, mesh/15021]     # two Service ports, both stamped Protocol: TCP (:941)
+listener {name: web,  port: 15021, protocol: HTTP}
+  -> [status-port/15021, web/15021]      # same — appProtocol does not save it
+```
+
+and Kubernetes rejects two Service ports with the same `(protocol, port)` pair:
+
+```go
+// kubernetes release-1.33, pkg/apis/core/validation/validation.go, ValidateService
+// Check for duplicate Ports, considering (protocol,port) pairs
+key := core.ServicePort{Protocol: port.Protocol, Port: port.Port}
+_, found := ports[key]
+if found {
+    allErrs = append(allErrs, field.Duplicate(portPath, key))
+}
+```
+
+There is no `appProtocol` escape hatch in that check, and `extractServicePorts` stamps
+`corev1.ProtocolTCP` on every entry it appends (`:941`; UDP only via the QUIC extra at `:944-951`).
+A `Gateway` listener on `15021` passes the Gateway CRD (`minimum: 1`, and nothing reserves the mesh
+port — `grep -n "15021\|StatusPort"` over `gateway/` and `gatewaycommon/` hits only the hardcoded
+`:911`), and any namespace may create a Gateway of class `istio`. So everything above — the rejected
+patch, the five attempts, the silence — is reachable from one ordinary namespaced Gateway, with no
+ListenerSet, no `allowedListeners` grant and no version skew.
+
+The fix for 1b is one line: seed the set from the port the function itself just published
+(`portNums.Insert(15021)` next to `:915`) so "one Service port per listener port" actually holds. The
+executed control case shows what correct looks like — 63 listeners on distinct ports plus one
+ListenerSet listener → 64 Service ports, no duplicates, no zero. For the record, the rejection that
+1a relies on is `validation.IsValidPortNum` (apimachinery `pkg/util/validation/validation.go`:
+`1 <= port && port <= 65535`), reached from `validateServicePort`.
 
 That inverts the isolation the ListenerSet feature is built on. The data-plane collector goes out of
 its way to report every ListenerSet failure **on the ListenerSet** and keep going —
@@ -123,8 +241,9 @@ its way to report every ListenerSet failure **on the ListenerSet** and keep goin
 `ReportNotAllowedListenerSet`, `ReportListenerSetStatus`) rather than failing the parent. The
 provisioning path has no such isolation: an invalid child resource breaks its parent, and the tenant
 who created it cannot fix the parent, or even undo it themselves without an admin.
-Any namespace that may attach ListenerSets (`spec.allowedListeners`, see below) can wedge a shared
-gateway.
+Through 1b the same wedge needs no delegation at all: any namespace that may create a Gateway, or
+attach a ListenerSet (`spec.allowedListeners`, see below), can take a shared gateway's provisioning
+offline by naming a port it is not supposed to use.
 
 **Fix** — validate where the data plane does, and don't duplicate the rule:
 in the loop at `deploymentcontroller.go:406`, call `ListenerEntryPortNumber(listener)` and either
@@ -250,33 +369,139 @@ worth it.
 
 ---
 
-## 4. `reconcileClass` returns the conflict it just called "not really an error" — **Low**
+## 4. `uniquePortName` has an unguarded negative slice bound — **Low**, and not shown reachable
 
-**Where** `pilot/pkg/config/kube/gatewaycommon/gatewayclass.go:95-106`
+**Where** `pilot/pkg/config/kube/gatewaycommon/deploymentcontroller.go:961-975`
+
+```go
+func uniquePortName(name string, port int32, used sets.Set[string]) string {
+    if len(name) > 63 { name = name[:63] }
+    candidate := name
+    for suffix := fmt.Sprintf("-%d", port); used.Contains(candidate); suffix += "x" {
+        trimmed := name
+        if len(trimmed)+len(suffix) > 63 {
+            trimmed = trimmed[:63-len(suffix)]     // :969 — negative bound once len(suffix) > 63
+        }
+        candidate = trimmed + suffix
+    }
+    used.Insert(candidate)
+    return candidate
+}
+```
+
+`suffix` gains one `x` per iteration, so `63-len(suffix)` goes negative after about 58 iterations and
+the slice expression would panic; neither `pkg/kube/controllers` nor `pkg/queue` has a `recover()`
+(`grep -rn "recover()" pkg/kube/controllers/*.go pkg/queue/*.go` → no matches), so a panic there would
+take istiod down with it. This began as a Medium DoS with a construction to go with it. **Running the
+function removed the construction, and with it the severity.**
+
+Forcing iteration *i+1* requires the candidate iteration *i* is about to produce to be in `used`
+already, and each such candidate can be planted as an earlier listener's own name. 57 planters drive
+the loop 58 times, and 58 listeners is inside the CRD's `maxItems: 64` on `listeners` — so the
+listener count is not what stops it:
+
+```
+E3 target name len=63 valid-per-CRD=true
+E3 needed planter 58 is "-40000xxxx…x" (len 63): NOT a valid listener name per CRD pattern -> chain stops
+E3 planters required: 57 (+1 target = 58 listeners; CRD maxItems for listeners is 64)
+E3 CRD-valid chain ran; last port name="aaaa…aaa" len=63 validServicePortName=true
+```
+
+The chain halts one planter short of the bound, and for a principled reason. Listener names must match
+`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$` (Gateway and ListenerSet alike,
+`maxLength: 253`), while `sanitizeListenerNameForPort` only rewrites `.` to `-`; so no name the CRD
+accepts can sanitize to a string starting with `-` — exactly what the 59th iteration needs to find in
+`used`. Injecting that invalid name by hand still did not panic. The input is therefore not
+demonstrated to exist, and what protects this line is listener-name validation, not the array cap.
+
+What is left is a hardening note and an invariant worth writing down: the code is safe *because*
+`used` can never hold a name beginning with a dash, and nothing in the file says so. Give `used`
+another source — a configured status-port name, a second caller — and the bound goes live with istiod
+as the blast radius. Deciding the bound before slicing also hands the caller an exit:
+
+```go
+for i := 0; ; i++ {
+    suffix := fmt.Sprintf("-%d%s", port, strings.Repeat("x", i))
+    if len(suffix) >= 63 {
+        return ""                       // caller skips the listener rather than duplicating a name
+    }
+    candidate := name[:min(len(name), 63-len(suffix))] + suffix
+    if !used.Contains(candidate) {
+        used.Insert(candidate)
+        return candidate
+    }
+}
+```
+
+---
+
+## 5. `reconcileClass` keys its "conflict is not an error" branch on the wrong predicate — **Low**
+
+**Where** `pilot/pkg/config/kube/gatewaycommon/gatewayclass.go:95-104`, duplicated verbatim at
+`pilot/pkg/config/kube/agentgateway/gatewayclass.go:115-124`
 
 ```go
 _, err := c.classes.Create(gc)
 if err != nil && !kerrors.IsConflict(err) {
-    return err
+    return err                                                            // :97
 } else if err != nil && kerrors.IsConflict(err) {
     // This is not really an error, just a race condition
-    log.Infof("Attempted to create GatewayClass/%v, but it was already created", class)
+    log.Infof("Attempted to create GatewayClass/%v, but it was already created", class)   // :100
 }
 if err != nil {
-    return err            // :102-103 — conflicts land here
+    return err                                                            // :102-103
 }
 ```
 
-`AlreadyExists` is logged as benign and then returned, so the key is requeued. The queue is built
-with `controllers.WithMaxAttempts(25)` (`:51`), and that budget is shared with real failures: with
-several istiod replicas racing to create the same builtin classes at startup, every loser burns
-attempts. Once the budget is gone the item is dropped for good, and nothing re-triggers it — the
-event handler at `:56-59` only enqueues objects whose name is already a builtin class, so a class
-that was never created generates no event of its own. The result is a cluster silently missing a
-builtin GatewayClass until istiod restarts.
+The intent — log a lost create race, return no error — is stated at `:99` and never achieved. The
+reason matters for the fix, and it is not what the first revision of this document said.
 
-**Fix:** `if kerrors.IsConflict(err) { log.Infof(...); return nil }` right after `Create`, and drop
-the now-dead `else if`.
+`kerrors.IsConflict` matches `metav1.StatusReasonConflict`. A `Create` that loses to an existing
+object gets reason `AlreadyExists` — same 409, different reason — so `IsConflict` is false, the first
+branch returns at `:97`, and `:98-101` is dead code. That matches the repo's own convention: create
+races are handled with `IsAlreadyExists` (`pkg/kube/kclient/helpers.go:25`,
+`pkg/webhooks/validation/controller/controller.go:229`,
+`pilot/pkg/serviceregistry/kube/controller/autoserviceexportcontroller.go:144`), while the only three
+`IsConflict` call sites under `pilot/` and `pkg/` are this pattern twice plus
+`pkg/status/manager.go:44`, a status *update* conflict, where `Conflict` is the right predicate.
+Read out of the pinned library this time, and it holds. `k8s.io/apimachinery v0.37.1`,
+`pkg/api/errors/errors.go`:
+
+```go
+func IsConflict(err error) bool {                                   // :548
+	reason, code := reasonAndCodeForError(err)
+	if reason == metav1.StatusReasonConflict {
+		return true
+	}
+	if _, ok := knownReasons[reason]; !ok && code == http.StatusConflict {
+		return true
+	}
+	return false
+}
+```
+
+`metav1.StatusReasonAlreadyExists` is a member of `knownReasons` (`:52`), so a lost create race
+satisfies neither branch: `IsConflict` is false, the error returns at `:97`, and `:98-101` cannot
+execute. `IsAlreadyExists` (`:542`) is the predicate that matches it.
+
+What the code costs today is narrower than I first wrote, and I am correcting that: the error does
+return, the queue re-attempts, and the next `Reconcile` short-circuits at `:76-79` because the peer
+that won the race created the object, after which `Forget` resets the counter. So a startup race does
+not endanger the 25-attempt budget (`:49-51`), and "a cluster silently missing a builtin
+GatewayClass until istiod restarts" was overstated — dropping the key needs 25 *consecutive*
+failures, i.e. a persistent error such as a webhook refusing the create. What is left:
+
+- every builtin class is reconciled in one pass (`:67-72`) under a single queue key,
+  `types.NamespacedName{}` (`:63`), with errors aggregated — so one persistently failing class burns
+  the shared budget for all of them and drops the key for the whole set at once. That coupling is the
+  point of this finding, and it is invisible from the code's shape.
+- the log line at `:100` can never print, so a reader (or an operator told "the benign race is
+  logged") draws the wrong conclusion about which errors are tolerated.
+
+**Fix:** in both copies, immediately after `Create`:
+`if kerrors.IsAlreadyExists(err) { log.Infof(...); return nil }`, and delete the dead `else if`.
+Whichever form is chosen should land in both files — they are the same code, and only one of them is
+in this audit's scope.
 
 ---
 
@@ -285,11 +510,17 @@ the now-dead `else if`.
 Stated only for what I re-read in this pass, so the coverage is auditable:
 
 - **`NamespaceAcceptedByAllowListeners`** (`gatewaycommon/gateway_utils.go:84-120`) is the tenant
-  isolation boundary for ListenerSet attachment, and it is fail-closed: `allowedListeners` or
-  `namespaces` absent → deny; `from` absent, or `Selector` absent, or the namespace missing from
-  cache, or an unparseable selector → deny; `Same` compares against `parent.Namespace`, not the
-  caller's namespace. `NamespacesFromSelector` has an empty case body (the `// Fallthrough` comment
-  is decorative — Go does not fall through) and correctly drops through to the selector check, while
+  isolation boundary for ListenerSet attachment. Reading it branch by branch: `allowedListeners` or
+  `namespaces` absent → deny (`:87-89`); `from: All` → allow; `from: Same` → compares against
+  `parent.Namespace`, not the caller's namespace (`:95-96`); `from: None` → deny; an unknown `from`
+  value → deny (`:101-103`); `from: Selector` **or `from` omitted** (`:91`, `:99`) → the selector
+  alone decides, with nil selector (`:106-108`), unparseable selector (`:110-113`) and a namespace
+  missing from cache (`:114-118`) all denying. So `from` omitted is *not* a deny: it behaves as
+  `from: Selector`. That is still bounded — the selector is the Gateway admin's own — but it is the
+  one path where the default comes from the absence of a field rather than from the code, and it is
+  why this bullet used to be wrong here. `NamespacesFromSelector` has an empty case body (the
+  `// Fallthrough` comment is decorative — Go does not fall through) and correctly drops to the
+  selector check, while
   an unknown `from` hits `default: return false`. One implementation is shared by all four call
   sites (`deploymentcontroller.go:401`, `gateway_collection.go:139`,
   `agentgateway/gateway_collection.go:243`, `listener_conflict_collection.go:100`), so there is no
@@ -307,11 +538,15 @@ Stated only for what I re-read in this pass, so the coverage is auditable:
   `PushContext.SecretAllowed` caller has no handler context to give it. `to.Namespace` is pinned to
   the grant's own namespace (`:151`) and unknown `from`/`to` kinds are skipped rather than accepted
   (`:145-147`, `:158-160`), both fail-closed. A malformed resource name returns `false` (`:213-217`).
-- **Service port naming** (`deploymentcontroller.go:926-953`, `uniquePortName` `:961`,
-  `sanitizeListenerNameForPort` `:979`): duplicate listener names are disambiguated with the port
-  number, and the truncation reserves room for the suffix, so it cannot emit a >63-character port
-  name (which would invalidate the whole Service). `slices.Clone` before `SortFunc` (`:918`) avoids
-  sorting the caller's slice in place.
+- **Service port naming, partially** (`deploymentcontroller.go:926-953`):
+  `slices.Clone` before `SortFunc` (`:918`) avoids sorting the caller's slice in place; the sort
+  key (`:919-923`) is total, so listener-set ordering does not flip a name between reconciles; and
+  `uniquePortName` cannot emit a name *longer* than 63 characters — the invariant the Service
+  validator enforces as a DNS-1123 label (`ValidateDNS1123Label(sp.Name, …)` inside
+  `validateServicePort`) and the whole reason the helper exists. Executed control case: 63 listeners on
+  distinct ports plus one ListenerSet listener → 64 Service ports, no duplicate names, none over 63
+  characters. What it does not guarantee: the dedup does not see the status port (finding 1b), and the
+  *short*-end bound is unguarded (finding 4). Narrower than the "checked and correct" it replaced.
 - **`apply()` template safeguards** (`deploymentcontroller.go:795-813`): a kind allow-list, exact
   namespace equality and a name-prefix check stand between a namespace-user-controlled
   `parametersRef` ConfigMap and the API server, so a template overlay cannot create other kinds or
@@ -325,6 +560,20 @@ Stated only for what I re-read in this pass, so the coverage is auditable:
 `pilot/pkg/config/kube/agentgateway/` beyond the three lines cited above. Also un-audited here:
 `pkg/kube/krt` itself, apart from `fetch.go`/`collection.go` where the findings above depend on them.
 
-Suggested next step, if this is to go further: findings 1 and 2 are each a ~10-line patch plus a
-test, and both are worth a quick upstream check for whether they are already known before
-disclosing.
+## Handling
+
+Findings 1 and 2 are security-shaped — a namespace-scoped resource wedging a shared Gateway's
+provisioning, and a Gateway silently serving a different identity than the certificate it references
+while its status reads healthy. `BUGS-AND-FEATURE-REQUESTS.md` is explicit that security
+vulnerabilities must not be filed publicly, so: track 1 (with 1b), 2 and 4 as private security issues
+before any of this text becomes public, check upstream for existing reports, and merge this document
+only once the fixes exist. Findings 3 and 5 are ordinary bugs and can be filed openly.
+
+Triage order follows reachability, which is what the second pass changed: **1b first** (a listener on
+`15021` in an ordinary namespaced Gateway — no delegation, no skew), then **2** (a Gateway serving an
+identity other than the one it advertises), then 1a as CRD-skew hardening, then 3 and 5 as ordinary
+bugs. A kind-cluster run is still what closes 1 and 1b: the harness proves istiod *emits* the bad
+Service; only an API server proves it refuses to store one. Patches stay small — seed `portNums` with
+the status port, call `ListenerEntryPortNumber` at `:406`, index-not-count in `buildTLS` — each ~10
+lines plus a case in `deploymentcontroller_test.go` / `conversion_test.go`, which cover neither
+`15021` nor the zero port.
