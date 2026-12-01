@@ -170,11 +170,17 @@ more than 2 refs are rejected at `:2444`, `validCertCount >= 2` implies every sl
 `CredentialNames` cannot contain an empty string: the single-credential path is the only one
 affected.
 
-The generated listener then carries no identity: `pilot/pkg/networking/core/listener.go:182` reaches
-the SDS-backed branch only on
-`len(serverTLSSettings.GetCredentialNames()) > 0 || serverTLSSettings.CredentialName != ""`, so an
-empty name on a SIMPLE server chain falls through to it, and the certificate the user configured is
-never referenced.
+The listener does not fail — it silently picks up the wrong identity. With an empty
+`CredentialName` the server chain matches neither the `ISTIO_MUTUAL` case nor the credential case in
+`pilot/pkg/networking/core/listener.go:176-183` and lands in `default:`, which derives the SDS name
+from `serverTLSSettings.ServerCertificate` — empty for a `credentialRef`-based Gateway. Empty paths
+make `SdsCertificateConfig.GetResourceName()` return `""` (`pkg/security/security.go:538-543`), and
+`constructSdsSecretConfig` then falls back to `SDSDefaultResourceName` = `"default"`
+(`pilot/pkg/security/model/authentication.go:206-211, 252-257`,
+`pilot/pkg/security/model/authentication.go:39`). The filter chain therefore subscribes to the
+proxy's *default* SDS secret instead of the referenced certificate: the listener comes up serving
+the node's default key pair (or nothing, if the agent has no default), and nothing reports that the
+configured certificate was skipped.
 
 **(b) the error is dropped.** Any partial failure returns `nil` at `:2545`; `combinedErr` is only
 returned when *all* refs failed (`:2480-2482`). So a Gateway that references a nonexistent secret,
