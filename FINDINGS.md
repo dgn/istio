@@ -1,8 +1,9 @@
 # Istiod — Gateway API controller: bugs & security findings
 
-Scope: `pilot/pkg/config/kube/gateway/` and `pilot/pkg/config/kube/gatewaycommon/` (istiod's
-Gateway API translation and gateway-provisioning path), plus the `kube-gateway` chart template and
-the `krt` helpers they call.
+Scope: `pilot/pkg/config/kube/gateway/`, `pilot/pkg/config/kube/gatewaycommon/` and the parts of
+`pilot/pkg/config/kube/agentgateway/` named below (istiod's Gateway API translation and
+gateway-provisioning path), plus the `kube-gateway` chart template and the `krt` helpers they call.
+Findings 9 and 10 are in `agentgateway/` — new code, and where two of the three newest bugs are.
 
 **Method / trust level.** Every line quoted below was re-read directly out of the working tree in
 this pass (`awk`/`grep` dumps of the file contents at the stated line numbers), at
@@ -25,10 +26,19 @@ three findings, so evidence is split by kind:
 - **still not executed** — no istio test binary, no API server. Every "the API server rejects X" step
   below is the validator read at source, not a cluster that reproduced it.
 
+A third pass added a second harness, for the overlay path in finding 8: `strategicMergePatchYAML`,
+`patchHandleUnmarshal` and the post-patch guard copied verbatim out of `deploymentcontroller.go`, built
+against the pinned `k8s.io/api` / `k8s.io/apimachinery` v0.37.1 and run. That harness is what turned
+finding 8 from "I think the patch can rewrite `kind`" into output. Findings 9 and 10 are read-only
+again, but read against two dependencies the first pass could not reach: the agentgateway control-plane
+API (`PolicyTarget_ServiceTarget.Port` is proto3 `optional`, `resource.pb.go:10465`) and
+`sigs.k8s.io/gateway-api v1.7.0`'s `BackendTLSPolicy` CEL rules (`backendtlspolicy_types.go:126-127`).
+
 ### Which of these a user can actually hit
 
-Asked directly: *are these real user-facing bugs?* Four are, three are not, and the three that are
-not are severities I have dropped from Medium to Low. "Not user-facing" means a real cluster
+Asked directly: *are these real user-facing bugs?* Of the eleven rows below, seven are things a user
+can hit today, three are CRD-blocked hardening notes, and one (5) is cosmetic; the three that are not
+are severities I have dropped from Medium to Low. "Not user-facing" means a real cluster
 cannot reach the bad state through the API as it is installed today, because the Gateway API CRD
 rejects the input the code forgot to handle. That is still worth a guard — CRDs and code ship
 independently, and finding 1a is precisely what that skew looks like — but it is not something a
@@ -40,6 +50,9 @@ user will hit, and it should not be read in the same breath as the rows above it
 | 2 | **Yes** — a TLS listener with ≥2 `certificateRefs` where the first does not resolve | **Medium** | `conversion.go:2450-2488` | a count is used as an index and the conversion error is discarded → the listener serves the proxy's **default identity** while reporting `Programmed=True` |
 | 7 | Yes, on upgraded clusters with a custom gateway template | **Medium** (crash) | `deploymentcontroller.go:837-843` | unchecked type-assertion chain on the rendered pod template; a panic here kills istiod, since `controllers.Queue` does not recover |
 | 6 | **Yes** — anyone who labels or annotates a Gateway | **Low / Medium** (integrity) | chart `kube-gateway.yaml:49-71` + `deploymentcontroller.go:504-530` | a Gateway's own labels/annotations are rendered onto the provisioned pod template and override istiod's settings there; four keys are protected |
+| 8 | **Yes** — anyone who can create a Gateway and a ConfigMap in their own namespace | **Medium / High** (privilege escalation where istiod may write DaemonSets) | `deploymentcontroller.go:729-751` (guard) vs `:794-798`, `:867-874` | a `parametersRef` overlay rewrites the rendered object's `kind`; the identity guard compares `ObjectMeta` only, so a tenant turns their gateway Deployment into a DaemonSet istiod creates — *executed* |
+| 9 | **Yes** — every `BackendTLSPolicy` that targets a Service by port number | **Medium** | `agentgateway/policy_collection.go:170-186` | the parsed port is discarded (`_, convErr := strconv.Atoi`) so `Port` stays unset = *all ports*; an unresolvable named port degrades the same way, and conflict detection cannot see the overlap |
+| 10 | **Yes** — a Gateway with `spec.tls.backend.clientCertificateRef`, or a backend shared by two Gateways | **Medium** | `agentgateway/policy_collection.go:221-242` vs `listener.go:399-428` | the client certificate is dropped — silently — when the ref names a namespace (grant-checked one file over) or when ≥2 Gateways route to the backend |
 | 1a | No — both CRDs reject `port: 0` at admission | **Low** (hardening; this *is* the CRD-skew bug) | `deploymentcontroller.go:938-948` | a 0-valued port yields the port name `-auto--0` for every such listener |
 | 3 | No — `tls.mode` carries `default: Terminate` in both CRDs | **Low** (panic-hardening) | `conversion.go:1902,1905` | `*l.TLS.Mode` dereferenced where the other five readers nil-guard |
 | 4 | No — no input I could construct exceeds the bound | **Low** (hardening) | `deploymentcontroller.go:961-975` | the collision-avoidance loop is bounded one iteration short of its own limit |
@@ -491,7 +504,7 @@ races are handled with `IsAlreadyExists` (`pkg/kube/kclient/helpers.go:25`,
 `pkg/webhooks/validation/controller/controller.go:229`,
 `pilot/pkg/serviceregistry/kube/controller/autoserviceexportcontroller.go:144`), while the only three
 `IsConflict` call sites under `pilot/` and `pkg/` are this pattern twice plus
-`pkg/status/manager.go:44`, a status *update* conflict, where `Conflict` is the right predicate.
+`pilot/pkg/status/manager.go:44`, a status *update* conflict, where `Conflict` is the right predicate.
 Read out of the pinned library this time, and it holds. `k8s.io/apimachinery v0.37.1`,
 `pkg/api/errors/errors.go`:
 
@@ -667,6 +680,177 @@ shape that turns a chart typo into an istiod outage.
 
 ---
 
+## 8. A template overlay can change the **kind** of the object istiod creates — **Medium / High**
+
+**Who can hit it**: any namespace allowed to create a `Gateway` and a `ConfigMap` in its own namespace.
+The overlay input is namespaced and user-owned by design; the guard around it does not cover identity
+by kind.
+
+The chain, all in `deploymentcontroller.go`:
+
+1. `render` takes two overlays: the GatewayClass defaults ConfigMap in the istio namespace
+   (`:606-612`, admin-owned), and the Gateway's `infrastructure.parametersRef` (`:613-623`). The
+   second is the tenant's: `fetchParameters` (`:759-771`) deliberately **ignores `pr.Namespace`** and
+   pins `Namespace: gw.Namespace` (`:764`), so the ConfigMap is same-namespace — correct, and the
+   reason this is a namespaced attack rather than a cross-namespace read.
+2. Its `Data` is applied to every rendered object as a strategic-merge patch (`applyOverlay`,
+   `:675-754`). The only validation of the ConfigMap is that its keys are among the five overlay keys
+   (`:709-713`). The *values* are arbitrary patches.
+3. The post-patch guard (`:729-751`) exists to stop a patch changing what the object *is*: it compares
+   `ik.ObjectMeta` against `finalIK.ObjectMeta` field by field — name, generateName, namespace, UID,
+   resourceVersion, generation, both timestamps, ownerRefs, finalizers, managedFields — and returns
+   `illegal metadata change`. **`TypeMeta` is not in the comparison**, even though the same function
+   parsed it at `:676-684` to pick the typed struct. `kind` and `apiVersion` are identity, and neither
+   is checked.
+4. Nothing downstream notices. Strategic merge takes the patch value for a top-level scalar —
+   apimachinery v0.37.1 `mergeMap`: not-in-original `:1375-1387`, type mismatch `:1390-1401`, same-type
+   non-map/non-list `default: original[k] = patchV` (`patch.go:1426-1427`). And `apply()`'s own
+   safeguards (`:794-814`) re-check kind against an allow-list that **contains `DaemonSet`**
+   (`:795`), plus the namespace and name pins the patch does not touch.
+
+**Evidence — executed.** The two patch helpers and the guard copied verbatim, run against a
+chart-shaped Deployment:
+
+```
+--- benign overlay (control) ---
+  original: apiVersion="apps/v1" kind="Deployment"
+  after overlay: apiVersion="apps/v1" kind="Deployment"
+  identity guard (metadata only) passes: true
+--- overlay that sets kind/apiVersion ---
+  after overlay: apiVersion="apps/v1" kind="DaemonSet"
+  identity guard (metadata only) passes: true
+  container "istio-proxy" image="attacker.example/evil:latest"
+```
+
+The guard passes and the object is a DaemonSet. Where that lands depends on istiod's own RBAC:
+
+- `canManage` resolves the GVR in `d.clients` (`:867-874`); the wiring registers Service, Deployment,
+  ServiceAccount, HPA and PDB (`:181-215`) — **no DaemonSet** — so it takes the `if !f` branch and
+  returns `true, ""`, whose comment is explicit: "We won't be able to protect against overwrites
+  though". Then `d.patcher(gvr, …)` server-side-applies it (`:851`).
+- **If istiod can write `apps/daemonsets`**, a tenant holding only Gateway + ConfigMap write gets a
+  DaemonSet whose pod spec they authored — `hostNetwork`, `containers[].image`, `command`, the pod
+  template's `serviceAccountName` are all overlay-controlled, which is what the overlay feature is
+  *for* — created by istiod, so beyond the tenant's own RBAC, and on every node in the cluster. The
+  Deployment-only fields a DaemonSet schema lacks are removable in the same patch (`strategy: null`
+  deletes the key, `patch.go:1368-1373`), so the payload is constructible.
+- **If istiod cannot** — and in this tree it cannot: `grep -rn daemonsets manifests/charts/` hits only
+  `istio-cni` — the API server rejects the patch and `apply` returns `apply failed` (`:463-465`). Since
+  that is a hard `return` out of the apply loop, **every object after it is skipped too** — the
+  Gateway keeps whatever it had and never gets the rest — and none of it reaches Gateway status, the
+  same silence as finding 1b. (The render-time rejections next door, `:456-461`, are worse still:
+  "Just log error, we do not need to retry since rendering errors are not ephemeral", `return nil`.)
+
+Two details say the kind row and the guard were not written together: the allow-list comment reads
+"only allow the 5 kinds defined in kube-gateway.yaml" while the set lists six (`:792-795`), and the
+codebase has no non-overlay path to a DaemonSet at all (`grep -rn "kind: DaemonSet"
+manifests/charts/istio-control/istio-discovery/files/` → no hit), so the DaemonSet entry is reachable
+*only* through this hole — and `canManage` can never protect it.
+
+**Fix**: compare `ik.TypeMeta == finalIK.TypeMeta` in the existing guard, or reject patches that carry
+`apiVersion`/`kind` — `applyOverlay` holds the patch map at `:718`, so either is ~3 lines. Then make
+`apply()` require the applied kind to equal the kind the template rendered, and either give DaemonSet a
+cache-backed client or drop it from `allowedKinds` so `canManage` is never in "unknown GVR, allow it
+anyway" for a kind that starts pods. A test: an overlay containing `kind: DaemonSet` must fail with
+`illegal metadata change`.
+
+---
+
+## 9. `BackendTLSPolicy.sectionName` is thrown away for Service targets — **Medium**
+
+`agentgateway/policy_collection.go:170-186`, Service branch of the target switch (condensed — `…`
+marks the elided loop body, the rest is verbatim):
+
+```go
+			if sn := target.SectionName; sn != nil {
+				_, convErr := strconv.Atoi(string(*sn))   // :172 — the number is discarded
+				if convErr != nil {
+					// Named port — look up the actual port number
+					svc := ptr.Flatten(krt.FetchOne(krtctx, inputs.Services, ...))
+					if svc != nil { for _, p := range svc.Spec.Ports { if p.Name == string(*sn) { … svcTarget.Port = &port } } }
+				}
+			}
+```
+
+`Atoi` is used only to decide *whether* to do a named lookup. When it succeeds — `sectionName: "8443"`,
+the plain numeric form the field exists for — the `if` body is skipped and `svcTarget.Port` is never
+set. The target was built as `{Namespace, Hostname}` (`:166-169`) and `Port` is proto3 `optional`
+(`*uint32`, `resource.pb.go:10465`), so unset means the policy targets the Service **without a port
+restriction**: TLS applies to every port of the backend.
+
+The named-port path fails the same way from the other side: `svc == nil` (Service not created yet, or
+not yet synced — ordinary when a policy is applied alongside its Service) or no port with that name
+(typo) leaves `Port` nil. Both degrade "one port" into "all ports" with `Accepted` left true — nothing
+in either path sets a condition, unlike the unsupported-input cases elsewhere in the file (both in
+`getBackendTLSCACert`, `:307-312`, `:321-327`).
+
+Conflict detection cannot see the overlap either: `btlsTargetEqual` (`:403-408`) compares the raw
+sectionName *strings* (`ptr.Equal(a.SectionName, b.SectionName)`), so `"8443"` ≠ absent is "different
+target", no conflict; both policies are then emitted with distinct keys (`:244-247`, keyed by policy
+name) and both targets cover the same backend. Which one the data plane honours is agentgateway's
+choice, not istiod's.
+
+Three comparisons make the intent unambiguous:
+
+- the InferencePool branch of the same switch *does* use its parse result (`:194-198`) — and discards
+  its error the same way (`parsed, _ := strconv.Atoi`), so a non-numeric sectionName there yields
+  `Port = &0`, a target matching no real port;
+- the older controller keeps the name and resolves later (`gateway/backend_policies.go:204-212`,
+  "Port-specific TLS setting", `Number: 0 // Will be resolved later`), so there a bad name matches
+  nothing rather than everything. Same feature, two behaviours in one repo;
+- `policy_collection_test.go:71` is the only `SectionName` in any test in the package (two matching
+  lines in `policy_collection_test.go`, `:65` and `:71`, none in the other five test files), and it
+  uses the named form (`"https"`, with `Kind: "Service"` at `:68`). No numeric case — consistent with
+  the numeric branch never having worked.
+
+**User-visible**: pinning backend TLS to one port applies it to the whole Service, so a plaintext port
+on the same Service starts getting CA and `validation.hostname` verification and fails; and a
+port-specific policy silently competes with a service-wide one. Fix: `if port, err :=
+strconv.Atoi(*sn); err == nil { svcTarget.Port = &port }`, and when a named port cannot be resolved
+report it (`Accepted=False`) instead of widening; in the InferencePool branch propagate the `Atoi`
+error instead of emitting port 0.
+
+---
+
+## 10. Gateway backend client certificate silently dropped — two ways — **Medium**
+
+Gateway API v1.7 `Gateway.spec.tls.backend.clientCertificateRef` (`gateway_types.go:642-667`) is
+validated in `agentgateway/listener.go:399-428`: `buildSecretReference` then an explicit grant check
+(`:417-426`, `AgwSecretAllowed` → `GatewayReasonRefNotPermitted`). Its doc comment closes with "the
+certificate itself is wired into backend TLS policies separately (see BackendTLSPolicyCollection)".
+The consumer drops it in two places (`policy_collection.go:221-242`):
+
+1. **Cross-namespace refs are ignored even with the grant the validator required.** `:226` is
+   `if clientRef.Namespace == nil && (clientRef.Kind == nil || *clientRef.Kind == "Secret")`. Gateway
+   API allows a cross-namespace ref once a ReferenceGrant permits it ("It refers to a resource in
+   another namespace UNLESS there is a ReferenceGrant in the target namespace that allows the
+   certificate to be attached", `gateway_types.go:654-657`), and `listener.go:417-426` is the half that
+   checks the grant — so a ref that names a namespace *and* has a grant is accepted, then never reaches
+   `res.Cert`/`res.Key` (`:233-238`), with no condition set anywhere. `listener.go` says permitted, the
+   Gateway reads `Programmed=True`, and the certificate is never sent. There is no spec clause excusing
+   that; it is the same "status and data plane disagree" shape as finding 2.
+
+   The non-`Secret` kinds are a weaker version of the same silence: gateway-api marks them "Support:
+   Implementation-specific" (`:664-665`), so declining to implement one is legitimate — but istiod
+   resolves nothing and says nothing, and the field's own validity rule covers it: "It refers to a
+   resource that cannot be resolved … the `ResolvedRefs` condition on the Gateway MUST be set to False
+   with the Reason `InvalidClientCertificateRef`" (`:648-652`).
+2. **The second Gateway to use a backend kills the certificate for both.** The lookup is gated on
+   `if uniqueGateways.Len() == 1` (`:221`), and `res` is built once *before* the per-gateway emit loop
+   (`:262-275`). `uniqueGateways` is filled from `ancestorIndex` (`:145-149`), whose producer is a
+   gateway × backend cross product per route (`buildAncestorPairs`, `:580-588`), with gateway
+   namespaces taken from each parentRef (`:542-546`) and waypoint gateways folded in (`:554-578`) — so
+   two Gateways, in one namespace or two, is enough. The moment any other Gateway — typically another
+   team's — routes to the same Service, neither Gateway's client certificate is attached, with no status
+   anywhere. Team B adds a Gateway, team A's backend mTLS handshakes start failing.
+
+**Fix**: move the cert resolution inside the gateway loop and take it from that gateway's own ref — the
+emit already scopes an `AgwResource` per gateway (`:265-268`), so the data is already there. For the
+namespace case, honour the ref the validator authorized (same `AgwSecretAllowed` call) or set a
+condition saying it is unsupported; do not accept it in status and drop it in the data plane.
+
+---
+
 ## Checked and found correct
 
 Stated only for what I re-read in this pass, so the coverage is auditable:
@@ -701,10 +885,11 @@ Stated only for what I re-read in this pass, so the coverage is auditable:
   and always emits `ns/hostname` for every namespace returned by `namespacesFromSelector`, falling
   back to `~/hostname` ("match nothing") rather than an empty list. Unmatched `from` values yield
   `*` only after `from: All`/`nil` are handled (`:247-257`).
-- **The provisioned objects cannot escape their Gateway**: kind allow-list
-  (`deploymentcontroller.go:794-798`), namespace pin (`:801-804`), name pin (`:806-814`), and
-  `canManage` refuses to overwrite an existing object that lacks the managed-by label
-  (`:867-883`). Finding 6 is about *what* goes into those objects, not where they go.
+- **The provisioned objects cannot escape their Gateway — namespace and name**:
+  namespace pin (`deploymentcontroller.go:801-804`) and name pin (`:806-814`) hold against an
+  overlay, and `canManage` refuses to overwrite an existing object that lacks the managed-by label
+  (`:867-883`) — *for the five kinds it has a client for*. An earlier version of this bullet also
+  claimed the kind allow-list kept an overlay inside its lane; it does not, see finding 8.
 
 - **`NamespaceAcceptedByAllowListeners`** (`gatewaycommon/gateway_utils.go:84-120`) is the tenant
   isolation boundary for ListenerSet attachment. Reading it branch by branch: `allowedListeners` or
@@ -744,20 +929,39 @@ Stated only for what I re-read in this pass, so the coverage is auditable:
   distinct ports plus one ListenerSet listener → 64 Service ports, no duplicate names, none over 63
   characters. What it does not guarantee: the dedup does not see the status port (finding 1b), and the
   *short*-end bound is unguarded (finding 4). Narrower than the "checked and correct" it replaced.
-- **`apply()` template safeguards** (`deploymentcontroller.go:795-813`): a kind allow-list, exact
-  namespace equality and a name-prefix check stand between a namespace-user-controlled
-  `parametersRef` ConfigMap and the API server, so a template overlay cannot create other kinds or
-  write outside the Gateway's namespace.
+- **`parametersRef` cannot reach another namespace's ConfigMap** (`deploymentcontroller.go:759-771`):
+  `fetchParameters` takes the kind/group check first (`:762`, `:768`) and then **ignores the
+  user-supplied `pr.Namespace`**, returning `Namespace: gw.Namespace` (`:764`). I looked specifically
+  because a cross-namespace `parametersRef` would be a ConfigMap-disclosure primitive — istiod reads
+  it with cluster-wide permissions and merges its contents into an object the requester can read — and
+  there isn't one. The *content* side of the same path is finding 8.
+- **`BackendTLSPolicy` conflict detection is namespace-scoped** (`agentgateway/policy_collection.go`):
+  the target index key is `o.Namespace/e.Kind/e.Name` (`:80`) and the lookup key matches it (`:139`),
+  so two tenants each holding a `BackendTLSPolicy` for their own `foo` service do not mark each other
+  conflicted. The premise is gateway-api's own: `backendtlspolicy_types.go:124` states "Namespace is not
+  checked because targetRefs only supports same-namespace targets" — which is only safe if the key is
+  namespace-scoped, as it is here.
+  `btlsComparePolicy` (`:385-401`) breaks ties on creationTimestamp, then namespace, then name — a
+  total order, so exactly one policy wins.
+- **`resolveGatewayBackendTLS` grant-checks before it is happy** (`agentgateway/listener.go:399-428`):
+  `buildSecretReference` then `tlsRes.Source.Namespace != namespace && !AgwSecretAllowed(...)` →
+  `GatewayReasonRefNotPermitted` (`:417-426`). The authorization itself is right; finding 10 is that
+  the consumer one file over never uses what was authorized.
 
 ## Not audited
 
-`gateway/inferencepool_collection.go`, `gateway/backend_policies.go`, `gateway/conditions.go`,
-`gateway/supported_features.go`, `gateway/controller.go` beyond `SecretAllowed` and `HasSynced`,
-`gatewaycommon/context.go` and `gatewaycommon/classinfo.go`. In `agentgateway/` I read
-`parentref.go` (`ReferenceAllowed`, `extractParentReferenceInfo`), `listener.go`
-(`buildHostnameMatch`, `namespacesFromSelector`), the `AgwParentInfo` construction at
-`gateway_collection.go:296` and `:492`, and `gatewayclass.go` — the other ~8.5k lines of that
-package are unaudited, which matters precisely because it is new code. Also un-audited here:
+`gateway/inferencepool_collection.go`, `gateway/conditions.go`, `gateway/supported_features.go`,
+`gateway/controller.go` beyond `SecretAllowed` and `HasSynced`, `gatewaycommon/context.go` and
+`gatewaycommon/classinfo.go`. In `agentgateway/` I read `parentref.go` (`ReferenceAllowed`,
+`extractParentReferenceInfo`), `listener.go` (`buildHostnameMatch`, `namespacesFromSelector`,
+`resolveGatewayBackendTLS`), the `AgwParentInfo` construction at `gateway_collection.go:296` and
+`:492`, `gatewayclass.go`, and the `BackendTLSPolicy` path of `policy_collection.go` (`:71-408`)
+— findings 9 and 10; the policy file's remaining input types and the other ~8k lines of that package
+(`agw.go`, `routes.go`, `route_collections.go`, `inferencepool_collection.go`,
+`references_collection.go`) are unaudited, which matters precisely because it is new code.
+`gateway/backend_policies.go` moved from "not audited" to "partly read" while chasing finding 9 —
+enough of the port/section resolution (`:188-232`) to compare it with the agentgateway path, not
+enough of its status handling to make claims. Also un-audited here:
 `pkg/kube/krt` itself, apart from `fetch.go`/`collection.go` where the findings above depend on them.
 
 **One lead I did not file, and why.** `agentgateway.ReferenceAllowed` checks only that a Service
@@ -773,17 +977,21 @@ start next.
 
 ## Handling
 
-Findings 1 and 2 are security-shaped — a namespace-scoped resource wedging a shared Gateway's
-provisioning, and a Gateway silently serving a different identity than the certificate it references
-while its status reads healthy. `BUGS-AND-FEATURE-REQUESTS.md` is explicit that security
+Findings 1, 2 and 8 are security-shaped — a namespace-scoped resource wedging a shared Gateway's
+provisioning; a Gateway silently serving a different identity than the certificate it references while
+its status reads healthy; and a namespaced `parametersRef` overlay escaping the guard that is supposed
+to pin what the provisioned object *is*, which becomes privilege escalation wherever istiod is allowed
+to write DaemonSets. `BUGS-AND-FEATURE-REQUESTS.md` is explicit that security
 vulnerabilities must not be filed publicly, so: track 1 (with 1b), 2 and 4 as private security issues
 before any of this text becomes public, check upstream for existing reports, and merge this document
 only once the fixes exist. Findings 3 and 5 are ordinary bugs and can be filed openly.
 
 Triage order follows reachability, which is what the second pass changed: **1b first** (a listener on
-`15021` in an ordinary namespaced Gateway — no delegation, no skew), then **2** (a Gateway serving an
-identity other than the one it advertises), then 1a as CRD-skew hardening, then 3 and 5 as ordinary
-bugs. A kind-cluster run is still what closes 1 and 1b: the harness proves istiod *emits* the bad
+`15021` in an ordinary namespaced Gateway — no delegation, no skew), then **8** (the guard fix is three
+lines and it is the only finding here that lets a namespace user reach beyond their own RBAC), then
+**2** (a Gateway serving an identity other than the one it advertises), then **9** (numeric
+`sectionName` is silently wrong for *every* user of that field, and the fix is four lines), then **10**,
+then 1a as CRD-skew hardening, then 3 and 5 as ordinary bugs. A kind-cluster run is still what closes 1 and 1b: the harness proves istiod *emits* the bad
 Service; only an API server proves it refuses to store one. Patches stay small — seed `portNums` with
 the status port, call `ListenerEntryPortNumber` at `:406`, index-not-count in `buildTLS` — each ~10
 lines plus a case in `deploymentcontroller_test.go` / `conversion_test.go`, which cover neither
