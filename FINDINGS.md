@@ -25,17 +25,32 @@ three findings, so evidence is split by kind:
 - **still not executed** — no istio test binary, no API server. Every "the API server rejects X" step
   below is the validator read at source, not a cluster that reproduced it.
 
-| # | Severity | Where | Summary |
-|---|----------|-------|---------|
-| 1 | **High** | `gatewaycommon/deploymentcontroller.go:407` → `:906-953` | One bad port aborts the managed gateway's whole Service and provisioning silently stalls. 1a: a ListenerSet listener with no `port` → `port: 0` (blocked by the v1.7.0 CRD; reachable under CRD skew). 1b: a listener on `15021` duplicates the status port → duplicate `(TCP,15021)` — **reachable today** from a namespaced Gateway |
-| 2 | **Medium** | `gateway/conversion.go:2450-2488` | Index/count mix-up makes a TLS listener silently drop the one valid certificate, and the error is swallowed so status reports the listener healthy |
-| 3 | **Medium** | `gateway/conversion.go:1902,1905` | `*l.TLS.Mode` dereferenced without a nil check in a `krt` collection; every other site in the repo nil-checks it |
-| 4 | **Low** | `gatewaycommon/deploymentcontroller.go:961-975` | `uniquePortName` has an unguarded negative slice bound — kept safe only by CRD name validation, which nothing nearby mentions |
-| 5 | **Low** | `gatewaycommon/gatewayclass.go:95-104` | The "a conflict is not really an error" branch keys on the wrong error predicate and returns the error anyway |
+### Which of these a user can actually hit
+
+Asked directly: *are these real user-facing bugs?* Four are, three are not, and the three that are
+not are severities I have dropped from Medium to Low. "Not user-facing" means a real cluster
+cannot reach the bad state through the API as it is installed today, because the Gateway API CRD
+rejects the input the code forgot to handle. That is still worth a guard — CRDs and code ship
+independently, and finding 1a is precisely what that skew looks like — but it is not something a
+user will hit, and it should not be read in the same breath as the rows above it.
+
+| # | User-facing? | Severity | Where | Summary |
+|---|---|---|---|---|
+| 1b | **Yes** — any namespace allowed to create a Gateway; cross-tenant when reached from a ListenerSet attached to a shared Gateway | **High** | `deploymentcontroller.go:909-912` → `:938-948` | a listener on `15021` duplicates the status port → the Service is rejected → provisioning for that Gateway wedges permanently, with no status saying so |
+| 2 | **Yes** — a TLS listener with ≥2 `certificateRefs` where the first does not resolve | **Medium** | `conversion.go:2450-2488` | a count is used as an index and the conversion error is discarded → the listener serves the proxy's **default identity** while reporting `Programmed=True` |
+| 7 | Yes, on upgraded clusters with a custom gateway template | **Medium** (crash) | `deploymentcontroller.go:837-843` | unchecked type-assertion chain on the rendered pod template; a panic here kills istiod, since `controllers.Queue` does not recover |
+| 6 | **Yes** — anyone who labels or annotates a Gateway | **Low / Medium** (integrity) | chart `kube-gateway.yaml:49-71` + `deploymentcontroller.go:504-530` | a Gateway's own labels/annotations are rendered onto the provisioned pod template and override istiod's settings there; four keys are protected |
+| 1a | No — both CRDs reject `port: 0` at admission | **Low** (hardening; this *is* the CRD-skew bug) | `deploymentcontroller.go:938-948` | a 0-valued port yields the port name `-auto--0` for every such listener |
+| 3 | No — `tls.mode` carries `default: Terminate` in both CRDs | **Low** (panic-hardening) | `conversion.go:1902,1905` | `*l.TLS.Mode` dereferenced where the other five readers nil-guard |
+| 4 | No — no input I could construct exceeds the bound | **Low** (hardening) | `deploymentcontroller.go:961-975` | the collision-avoidance loop is bounded one iteration short of its own limit |
+| 5 | Partially — no user-visible symptom in normal operation | **Low** | `gatewaycommon/gatewayclass.go:96-98` | the `AlreadyExists`-is-transient branch is dead code; today that means one spurious error log, plus a trap if `IsConflict` is ever "fixed" |
+
+Finding 1 is two rows because its halves are not equally reachable; the detail is still the one
+section below.
 
 ---
 
-## 1. A listener that collides with the managed Service's ports wedges gateway provisioning — **High**
+## 1. A listener that collides with the managed Service's ports wedges gateway provisioning — **High (1b) / Low (1a)**
 
 **Where**
 - `pilot/pkg/config/kube/gatewaycommon/deploymentcontroller.go:397-411, 425`
@@ -326,7 +341,7 @@ Returning `combinedErr` is a status-visible change (a partially broken listener 
 
 ---
 
-## 3. Unguarded `*l.TLS.Mode` in the east-west listener check — **Medium**
+## 3. Unguarded `*l.TLS.Mode` in the east-west listener check — **Low**, not reachable with the pinned CRDs
 
 **Where** `pilot/pkg/config/kube/gateway/conversion.go:1898-1909`, called from `:2251`
 
@@ -355,6 +370,15 @@ Grepping `pilot/` for `.TLS.Mode` outside tests leaves `conversion.go:1902,1905`
 that dereferences a listener's `TLS.Mode` without checking it. The check runs inside the listener
 collection (`buildListener`), and `pkg/kube/krt` has no `recover()` — a panic there takes istiod
 down, not just that Gateway.
+
+**Why it is Low and not Medium.** The CRD says so explicitly rather than leaving me to assume: in
+both schemas the `tls` object has **no `required:` list** — the only `required:` on a listener is
+`[name, port, protocol]` (`/tmp/gateways.yaml:1298-1301`, same shape in the ListenerSet CRD) —
+while `mode` carries `default: Terminate` (`/tmp/gateways.yaml:1249-1250`). The API server fills
+`mode` in whenever `tls` is present, and rejects a `tls`-less HTTPS listener, so neither nil state
+is constructible through the API. It stays on the list as a guard the code should have, not as a
+bug a user can hit; `deploymentcontroller.go:837-843` below is the same class of defect that *is*
+reachable.
 
 **Reachability, stated honestly:** the Gateway API CRD defaults `tls.mode` to `Terminate`, so an
 object written through a current CRD cannot arrive with `Mode == nil`. Structural-schema defaults
@@ -437,6 +461,10 @@ for i := 0; ; i++ {
 
 ## 5. `reconcileClass` keys its "conflict is not an error" branch on the wrong predicate — **Low**
 
+On the user-facing question this one is honestly *cosmetic* today: the visible symptom is one
+`error handling ..., retrying` log line per race, because the queue retries and the next pass wins.
+Its weight is as a trap for the next reader, not as a live bug.
+
 **Where** `pilot/pkg/config/kube/gatewaycommon/gatewayclass.go:95-104`, duplicated verbatim at
 `pilot/pkg/config/kube/agentgateway/gatewayclass.go:115-124`
 
@@ -505,9 +533,178 @@ in this audit's scope.
 
 ---
 
+## 6. A Gateway's own labels and annotations override istiod's settings on the pod template — **Low / Medium** (integrity)
+
+**Where**: `deploymentcontroller.go:504-530`,
+`manifests/charts/istio-control/istio-discovery/files/kube-gateway.yaml:49-71`,
+`pilot/pkg/features/experimental.go:159-161`, `pkg/kube/inject/template.go:406-417`.
+
+This is the finding that came out of asking "is it user-facing?" rather than out of reading for
+bugs. It is **not** a cross-tenant escalation — the limits below are checked, not assumed — but
+unlike 1a/3/4 it is reachable by an ordinary user doing an ordinary thing, and it degrades
+something istiod relies on.
+
+**The chain.** `PILOT_ENABLE_GATEWAY_API_COPY_LABELS_ANNOTATIONS` defaults to **true**
+(`experimental.go:159`), so `extractInfrastructureMetadata` hands back *the Gateway object's own*
+labels and annotations whenever `spec.infrastructure` does not set its own
+(`deploymentcontroller.go:515-530`). The only filtering in the path is `translateInfraMeta`'s
+prefix skip:
+
+```go
+504	func translateInfraMeta[K ~string, V ~string](meta map[K]V) map[string]string {
+505		infra := make(map[string]string, len(meta))
+506		for k, v := range meta {
+507			if strings.HasPrefix(string(k), "gateway.networking.k8s.io/") {
+508				continue // ignore this prefix to avoid conflicts
+509			}
+510			infra[string(k)] = string(v)
+511		}
+512		return infra
+513	}
+```
+
+That map is rendered straight into the Deployment's pod template (`kube-gateway.yaml:49-71`). What
+is protected is exactly four keys — `kubectl.kubernetes.io/last-applied-configuration` and three
+`gateway.istio.io/*` keys, dropped by `omit` (`template.go:372-386`) — plus whatever sits in a
+`strdict` *after* the user map, because `mergeMaps` is last-write-wins (`template.go:406-417`):
+
+```yaml
+59	      labels:
+60	        {{- toJsonMap
+61	          (strdict
+62	            "sidecar.istio.io/inject" "false"
+63	            "service.istio.io/canonical-name" .DeploymentName
+64	            "service.istio.io/canonical-revision" "latest"
+65	           )
+66	          .InfrastructureLabels
+67	          (strdict
+68	            "gateway.networking.k8s.io/gateway-name" .Name
+```
+
+`gateway.networking.k8s.io/gateway-name`, `.../gateway-class-name` and `gateway.istio.io/managed`
+sit in the **trailing** `strdict`, so istiod wins those — which is why the Deployment selector and
+the ownership model hold. But `sidecar.istio.io/inject: "false"` is in the **leading** one (`:62`),
+so a Gateway carrying `sidecar.istio.io/inject: "true"` puts that label on its own proxy pod
+template, and `service.istio.io/canonical-name` / `-revision` can be replaced the same way. For
+annotations (`:51-58`) the user map is also first, and only `istio.io/rev` plus the three
+`prometheus.io/*` keys are asserted after it — so every other annotation arrives on the pod istiod
+created, including the ones the sidecar injector acts on (`proxy.istio.io/config`,
+`sidecar.istio.io/proxyImage`, `inject.istio.io/*`).
+
+**Limits, checked.** `DeploymentController.apply` pins the namespace to the Gateway's own
+(`deploymentcontroller.go:801-804`), rejects any object name that is not one of the expected names
+or prefixed with the Gateway's name (`:806-814`), and restricts kinds to a fixed set (`:794-798`).
+`TemplateInput` is built from the **Gateway** object alone (`:435-442`:
+`extractInfrastructureLabels(gw)`, `extractInfrastructureAnnotations(gw)`) — a ListenerSet
+contributes listeners, never metadata, so a tenant cannot reach a shared Gateway's pod template
+this way. No RBAC escalation, no cross-tenant write: the user is relabelling the proxy that serves
+their own traffic.
+
+**Impact, and what I did not run.** The consequence I'd expect is a second istio-proxy injected
+into the gateway pod in an injection-enabled namespace — which is what `inject: "false"` is *for* —
+on a pod whose annotations already name an arbitrary image and bootstrap. I did **not** run this,
+and I have not confirmed the injector's precedence for Deployment-created pods in this tree; that
+is webhook behaviour, outside the files I audited. What is verified is narrower and still enough to
+file: istiod writes user-controlled metadata into a pod template it owns, uses it to override its
+own guard rail, and protects four keys where the set it depends on is larger. The mismatch shows in
+the code's own intent — `omit` exists and so does the `gateway.networking.k8s.io/` skip, so someone
+decided filtering was needed and stopped at the keys that had already broken something.
+
+**Fix**: invert it. Render user metadata first and re-assert *every* key istiod owns afterwards
+(`sidecar.istio.io/inject`, `service.istio.io/canonical-*`, anything the injector or istio-agent
+reads), or allow-list by prefix. A denylist that has to grow to the size of the injector's
+annotation set will not stay correct.
+
+---
+
+## 7. `apply`'s upgrade shim dereferences the rendered pod template through unchecked type assertions — **Medium** (crash)
+
+**Where**: `pilot/pkg/config/kube/gatewaycommon/deploymentcontroller.go:835-844`.
+
+**The code.** Right before the patch is issued, a shim preserves the pre-1.24 selector on upgraded
+clusters:
+
+```go
+835		// Because in 1.24 we removed old label "istio.io/gateway-name", in order to not mutate the deployment.spec.Selector during upgrade.
+836		// we always use the old `selector` value
+837		if gvr.Resource == "deployments" {
+838			deployment := d.deployments.Get(us.GetName(), us.GetNamespace())
+839			if deployment != nil && deployment.Spec.Selector.MatchLabels["istio.io/gateway-name"] != "" {
+840				us.Object["spec"].(map[string]any)["selector"] = deployment.Spec.Selector
+841				us.Object["spec"].(map[string]any)["template"].(map[string]any)["metadata"].(map[string]any)["labels"].(map[string]any)["istio.io/gateway-name"] = deployment.Spec.Template.ObjectMeta.Labels["istio.io/gateway-name"]
+842			}
+843		}
+```
+
+Line 841 is a four-deep chain of unchecked assertions against the *rendered* object: `spec` →
+`template` → `metadata` → `labels`. Any of them absent, or present as a non-map (a `labels:` that
+renders to `null`, which `toJsonMap` can produce — `template.go:364-370` marshals `mergeMaps()` of
+no maps to the JSON `null`), makes the assertion fail and panic.
+
+**Why a panic here is not contained.** `DeploymentController` reconciles on `controllers.Queue`
+(`deploymentcontroller.go:95`, `:162`), and `Queue.processNextItem` calls `q.workFn(key)` with no
+`recover()` (`pkg/kube/controllers/queue.go:180-186`). The only crash handler in the neighbourhood
+is `pkg/kube/krt/processor.go:202`'s `defer utilruntime.HandleCrash()`, which serves krt
+processors, not this queue — and nothing in this repo sets `utilruntime.ReallyCrash = false` (grep
+finds no reference to the symbol), so even that path does not swallow a panic. So this is not
+"one Gateway fails to provision"; it is istiod exits.
+
+**How it is reached — and its honest limits.** Two conditions must both hold: the existing
+Deployment must still carry the legacy `istio.io/gateway-name` selector label (an upgrade from
+≤1.24, which is exactly what the comment describes), **and** the rendered template must lack a pod
+template label map. The shipped `kube-gateway.yaml` always emits labels, so this needs a custom
+gateway template supplied through GatewayClass parameters. That makes it an operator-authored-input
+bug, not a tenant-facing one, which is why it is Medium and not High. But the input is unvalidated
+before line 841 — the same function validates kind, namespace and name and then trusts the body —
+and the failure mode is a control-plane crash loop that survives restarts, because the reconcile is
+re-triggered by the object state that produced it. Read, not executed; I did not build a cluster
+with a custom template to prove the panic.
+
+**Fix**: read the value with `unstructured.NestedMap`/`NestedString` and return an error, or gate
+the whole shim on `NestedString(us.Object, "spec", "template", "metadata", "labels",
+"istio.io/gateway-name")` succeeding. A `.(map[string]any)` chain on rendered input is exactly the
+shape that turns a chart typo into an istiod outage.
+
+---
+
 ## Checked and found correct
 
 Stated only for what I re-read in this pass, so the coverage is auditable:
+
+- **Cross-namespace certificate refs are authorized before resolution** (`conversion.go:2457-2471`):
+  `!sameNamespace` → `grants.SecretAllowed(...)` → `continue` on denial, and the comment names CWE-203
+  as the reason for the ordering. `buildSecretReference` is only reached once the grant passes, so a
+  denied ref reveals nothing about whether the Secret exists. `validateBackendClientCertificateRef`
+  (`:2323-2380`) and the CA path (`:2490-2500`) do the same. Finding 2 is about what happens *after*
+  authorization succeeds, not to authorization.
+- **A grant denial cannot route traffic anyway.** `buildDestination` returns
+  `&istio.Destination{}` — empty host — together with the error (`conversion.go:1199-1201`,
+  `:1222`, `:1231`, `:1244`, `:1296`, `:1303`, `:1307`), and `buildHTTPDestination` deliberately
+  appends it and keeps going (`:1059-1069`, "we will gracefully drop invalid backends"). I chased
+  that "keep going" looking for a grant bypass and there isn't one: the appended destination has no
+  host, so it cannot reach another namespace's Service. (The one case that returns a *live*
+  destination alongside an error is `:1234-1249`, XBackend — a not-found hostname there does get a
+  weighted cluster, which is the documented graceful-degradation behaviour, not a policy bypass.)
+- **Every-backend-`weight: 0` is handled on all four route kinds**: HTTP via
+  `DirectResponse{Status: 500}` (`conversion.go:230-235`), gRPC via `:325-327`, TCP and TLS via the
+  `internal.cluster.local:65535` sink (`:887-900`, `:911-924`). Weight-0 backends are dropped before
+  weights are read (`:1034-1037`), and `weights`/`action` are built in lockstep so `weights[i]` at
+  `:1069` cannot go out of range.
+- **Header and path regexes are passed through unanchored-wrapped on purpose** (`:1636-1639`,
+  `:1664-1667`): Gateway API's `RegularExpression` header match is a full-string match ("contiguous
+  with the beginning and end"), and Istio's `StringMatch.Regex` is too, so no wrapping is needed. I
+  checked this because a missing wrap here is a classic silent-mismatch bug; it does not apply.
+- **`agentgateway`'s route-attachment namespace check is not skippable.** `ReferenceAllowed`
+  (`parentref.go:134-172`) encodes the namespace inside the hostname string and skips the whole
+  block when `parent.Hostnames` is empty — which looked like a same/All bypass for wildcard
+  listeners. It isn't: `buildHostnameMatch` (`listener.go:215-237`) defaults the hostname to `*`
+  and always emits `ns/hostname` for every namespace returned by `namespacesFromSelector`, falling
+  back to `~/hostname` ("match nothing") rather than an empty list. Unmatched `from` values yield
+  `*` only after `from: All`/`nil` are handled (`:247-257`).
+- **The provisioned objects cannot escape their Gateway**: kind allow-list
+  (`deploymentcontroller.go:794-798`), namespace pin (`:801-804`), name pin (`:806-814`), and
+  `canManage` refuses to overwrite an existing object that lacks the managed-by label
+  (`:867-883`). Finding 6 is about *what* goes into those objects, not where they go.
 
 - **`NamespaceAcceptedByAllowListeners`** (`gatewaycommon/gateway_utils.go:84-120`) is the tenant
   isolation boundary for ListenerSet attachment. Reading it branch by branch: `allowedListeners` or
@@ -556,9 +753,23 @@ Stated only for what I re-read in this pass, so the coverage is auditable:
 
 `gateway/inferencepool_collection.go`, `gateway/backend_policies.go`, `gateway/conditions.go`,
 `gateway/supported_features.go`, `gateway/controller.go` beyond `SecretAllowed` and `HasSynced`,
-`gatewaycommon/context.go` and `gatewaycommon/classinfo.go`, and everything under
-`pilot/pkg/config/kube/agentgateway/` beyond the three lines cited above. Also un-audited here:
+`gatewaycommon/context.go` and `gatewaycommon/classinfo.go`. In `agentgateway/` I read
+`parentref.go` (`ReferenceAllowed`, `extractParentReferenceInfo`), `listener.go`
+(`buildHostnameMatch`, `namespacesFromSelector`), the `AgwParentInfo` construction at
+`gateway_collection.go:296` and `:492`, and `gatewayclass.go` — the other ~8.5k lines of that
+package are unaudited, which matters precisely because it is new code. Also un-audited here:
 `pkg/kube/krt` itself, apart from `fetch.go`/`collection.go` where the findings above depend on them.
+
+**One lead I did not file, and why.** `agentgateway.ReferenceAllowed` checks only that a Service
+parent exists (`parentref.go:93-102`), whereas the older controller it derives from also requires the
+parentRef to select a port on that Service (`gateway/conversion.go:685-690`, `servicePortSelected`)
+before accepting; nothing in `agentgateway/` references `servicePortSelected` at all (grep finds no
+hit). If nothing downstream compensates, a route whose `parentRef` names a port the Service does not
+have would read `Accepted=True` while producing no config — a status that lies, which is the class of
+bug users actually chase. I did not file it: I have not traced where agentgateway resolves Service
+parents into listeners, so I cannot yet say the config is wrong rather than merely described
+imprecisely, and I will not record a user-visible symptom I have not confirmed. It is where I would
+start next.
 
 ## Handling
 
