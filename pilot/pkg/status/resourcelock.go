@@ -18,6 +18,7 @@ import (
 	"context"
 	"strconv"
 	"sync"
+	"time"
 
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
@@ -26,6 +27,7 @@ import (
 	networking "istio.io/api/networking/v1alpha3"
 	"istio.io/istio/pkg/config"
 	"istio.io/istio/pkg/config/analysis/diag"
+	"istio.io/istio/pkg/slices"
 	"istio.io/istio/pkg/util/sets"
 )
 
@@ -49,6 +51,8 @@ type cacheEntry struct {
 	cacheResource Resource
 	// the perControllerStatus represents the latest version of the ResourceStatus
 	perControllerStatus map[*Controller]any
+	// retries counts how often this entry was retried because the store had not observed the resource yet.
+	retries int
 }
 
 type lockResource struct {
@@ -72,6 +76,8 @@ type WorkQueue struct {
 	lock sync.Mutex
 	// for each task, a cacheEntry which can be updated before the task is run so that execution will have latest values
 	cache map[lockResource]cacheEntry
+	// entries waiting to be retried. Pushing newer status removes the controller's status from these.
+	retrying map[lockResource][]*cacheEntry
 
 	OnPush func()
 }
@@ -92,14 +98,56 @@ func (wq *WorkQueue) Push(target Resource, ctl *Controller, progress any) {
 		}
 		wq.tasks = append(wq.tasks, key)
 	}
+	for _, e := range wq.retrying[key] {
+		delete(e.perControllerStatus, ctl)
+	}
 	wq.lock.Unlock()
 	if wq.OnPush != nil {
 		wq.OnPush()
 	}
 }
 
+// awaitRetry tracks e until it is requeued, so status pushed in the meantime takes precedence.
+func (wq *WorkQueue) awaitRetry(e *cacheEntry) {
+	wq.lock.Lock()
+	defer wq.lock.Unlock()
+	if wq.retrying == nil {
+		wq.retrying = map[lockResource][]*cacheEntry{}
+	}
+	key := convert(e.cacheResource)
+	// Status pushed since e was popped is queued already, since e's resource is still being worked on.
+	for ctl := range wq.cache[key].perControllerStatus {
+		delete(e.perControllerStatus, ctl)
+	}
+	wq.retrying[key] = append(wq.retrying[key], e)
+}
+
+// requeue adds an entry passed to awaitRetry back to the queue. Status pushed since then takes precedence.
+func (wq *WorkQueue) requeue(e *cacheEntry) {
+	wq.lock.Lock()
+	defer wq.lock.Unlock()
+	key := convert(e.cacheResource)
+	wq.retrying[key] = slices.FilterInPlace(wq.retrying[key], func(r *cacheEntry) bool { return r != e })
+	if len(wq.retrying[key]) == 0 {
+		delete(wq.retrying, key)
+	}
+	if len(e.perControllerStatus) == 0 {
+		return
+	}
+	if item, inqueue := wq.cache[key]; inqueue {
+		for ctl, progress := range e.perControllerStatus {
+			if _, f := item.perControllerStatus[ctl]; !f {
+				item.perControllerStatus[ctl] = progress
+			}
+		}
+		return
+	}
+	wq.cache[key] = *e
+	wq.tasks = append(wq.tasks, key)
+}
+
 // Pop returns the first item in the queue not in exclusion, along with it's latest progress
-func (wq *WorkQueue) Pop(exclusion sets.Set[lockResource]) (target Resource, progress map[*Controller]any) {
+func (wq *WorkQueue) Pop(exclusion sets.Set[lockResource]) cacheEntry {
 	wq.lock.Lock()
 	defer wq.lock.Unlock()
 	for i := 0; i < len(wq.tasks); i++ {
@@ -108,12 +156,12 @@ func (wq *WorkQueue) Pop(exclusion sets.Set[lockResource]) (target Resource, pro
 			t, ok := wq.cache[wq.tasks[i]]
 			wq.tasks = append(wq.tasks[:i], wq.tasks[i+1:]...)
 			if !ok {
-				return Resource{}, nil
+				return cacheEntry{}
 			}
-			return t.cacheResource, t.perControllerStatus
+			return t
 		}
 	}
-	return Resource{}, nil
+	return cacheEntry{}
 }
 
 func (wq *WorkQueue) Length() int {
@@ -136,6 +184,8 @@ type WorkerPool struct {
 	write func(*config.Config)
 	// the function to retrieve the initial status
 	get func(Resource) *config.Config
+	// the delay before retrying an entry the store had not observed yet
+	retryDelay func(retries int) time.Duration
 	// current worker routine count
 	workerCount uint
 	// maximum worker routine count
@@ -148,6 +198,7 @@ func NewWorkerPool(write func(*config.Config), get func(Resource) *config.Config
 	return &WorkerPool{
 		write:            write,
 		get:              get,
+		retryDelay:       defaultRetryDelay,
 		maxWorkers:       maxWorkers,
 		currentlyWorking: sets.New[lockResource](),
 		q: WorkQueue{
@@ -194,7 +245,8 @@ func (wp *WorkerPool) maybeAddWorker() {
 				return
 			}
 
-			target, perControllerWork := wp.q.Pop(wp.currentlyWorking)
+			entry := wp.q.Pop(wp.currentlyWorking)
+			target, perControllerWork := entry.cacheResource, entry.perControllerStatus
 
 			if target == (Resource{}) {
 				// could have been deleted, or could be no items in queue not currently worked on
@@ -206,6 +258,10 @@ func (wp *WorkerPool) maybeAddWorker() {
 			wp.lock.Unlock()
 			// work should be done without holding the lock
 			cfg := wp.get(target)
+			if storeIsBehind(cfg, target) {
+				wp.retry(entry, cfg == nil)
+				cfg = nil
+			}
 			if cfg != nil {
 				// Check that generation matches
 				if strconv.FormatInt(cfg.Generation, 10) == target.Generation {
@@ -224,6 +280,41 @@ func (wp *WorkerPool) maybeAddWorker() {
 			wp.lock.Unlock()
 		}
 	}()
+}
+
+const maxStoreRetries = 10
+
+func defaultRetryDelay(retries int) time.Duration {
+	return min(100*time.Millisecond<<(retries-1), 5*time.Second)
+}
+
+// storeIsBehind returns true if the store has not observed the generation of target yet. If it observed a newer
+// generation, whoever pushed target will push again once it observes it as well.
+func storeIsBehind(cfg *config.Config, target Resource) bool {
+	if cfg == nil {
+		return true
+	}
+	gen, err := strconv.ParseInt(target.Generation, 10, 64)
+	return err == nil && cfg.Generation < gen
+}
+
+// retry requeues an entry the store had not observed yet, since nothing else would push it again.
+func (wp *WorkerPool) retry(e cacheEntry, missing bool) {
+	if e.retries >= maxStoreRetries {
+		if missing {
+			// Most likely, the resource was deleted.
+			scope.Debugf("dropping status update for %v: not found", e.cacheResource)
+		} else {
+			scope.Warnf("dropping status update for %v: generation not observed", e.cacheResource)
+		}
+		return
+	}
+	e.retries++
+	wp.q.awaitRetry(&e)
+	time.AfterFunc(wp.retryDelay(e.retries), func() {
+		wp.q.requeue(&e)
+		wp.maybeAddWorker()
+	})
 }
 
 // Manipulator gives controllers an opportunity to manipulate the status of an object.

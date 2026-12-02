@@ -164,9 +164,128 @@ func TestWorkQueuePushUpdatesGeneration(t *testing.T) {
 	gen2.Generation = "2"
 	wq.Push(gen2, ctl, "status for generation 2")
 
-	target, progress := wq.Pop(sets.New[lockResource]())
-	g.Expect(target.Generation).To(Equal("2"))
-	g.Expect(progress[ctl]).To(Equal("status for generation 2"))
+	e := wq.Pop(sets.New[lockResource]())
+	g.Expect(e.cacheResource.Generation).To(Equal("2"))
+	g.Expect(e.perControllerStatus[ctl]).To(Equal("status for generation 2"))
+}
+
+// TestWorkerPoolRetriesWhenStoreIsBehind is a regression test for status updates being dropped when the store has not
+// observed the resource yet, as nothing else pushes them again.
+func TestWorkerPoolRetriesWhenStoreIsBehind(t *testing.T) {
+	gen := func(g int64) *config.Config {
+		return &config.Config{Meta: config.Meta{Generation: g}}
+	}
+	cases := []struct {
+		name string
+		// store returns the object for each lookup; the last one is repeated
+		store     []*config.Config
+		wantWrite bool
+		wantGets  int32
+	}{
+		{"not found, then observed", []*config.Config{nil, gen(2)}, true, 2},
+		{"older generation, then observed", []*config.Config{gen(1), gen(1), gen(2)}, true, 3},
+		{"never observed", []*config.Config{nil}, false, maxStoreRetries + 1},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			written := make(chan *config.Config, 1)
+			var gets atomic.Int32
+			mgr := NewManager(nil)
+			c := mgr.CreateIstioStatusController(func(status Manipulator, context any) {})
+			wp := NewWorkerPool(func(c *config.Config) {
+				written <- c
+			}, func(_ Resource) *config.Config {
+				n := int(gets.Add(1))
+				return tt.store[min(n, len(tt.store))-1]
+			}, 10)
+			wp.(*WorkerPool).retryDelay = func(int) time.Duration { return time.Millisecond }
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			wp.Run(ctx)
+
+			wp.Push(Resource{
+				GroupVersionResource: schema.GroupVersionResource{Group: "r1", Version: "r1"},
+				Namespace:            "r1",
+				Name:                 "r1",
+				Generation:           "2",
+			}, c, nil)
+
+			if tt.wantWrite {
+				g.Eventually(written).Should(Receive(HaveField("Generation", int64(2))))
+			} else {
+				g.Eventually(gets.Load).Should(Equal(tt.wantGets))
+				g.Consistently(written, 100*time.Millisecond).ShouldNot(Receive())
+			}
+			g.Expect(gets.Load()).To(Equal(tt.wantGets))
+		})
+	}
+}
+
+// TestWorkQueueRequeue verifies a retried entry does not override status pushed since it was popped.
+func TestWorkQueueRequeue(t *testing.T) {
+	res := Resource{
+		GroupVersionResource: schema.GroupVersionResource{Group: "r1", Version: "r1"},
+		Namespace:            "r1",
+		Name:                 "r1",
+	}
+	a, b := &Controller{}, &Controller{}
+	writeNewer := func(wq *WorkQueue) {
+		wq.Push(res, a, "a new")
+		wq.Pop(sets.New[lockResource]())
+		wq.Delete(res)
+	}
+	cases := []struct {
+		name string
+		// beforeRetry runs after the entry was popped, before it is scheduled for a retry
+		beforeRetry func(wq *WorkQueue)
+		// whileWaiting runs while the entry is waiting to be retried
+		whileWaiting func(wq *WorkQueue)
+		want         map[*Controller]any
+	}{
+		{
+			name: "no newer status",
+			want: map[*Controller]any{a: "a old", b: "b old"},
+		},
+		{
+			name:         "newer status pushed before retry was scheduled, then written",
+			beforeRetry:  func(wq *WorkQueue) { wq.Push(res, a, "a new") },
+			whileWaiting: func(wq *WorkQueue) { wq.Pop(sets.New[lockResource]()); wq.Delete(res) },
+			want:         map[*Controller]any{b: "b old"},
+		},
+		{
+			name:         "newer status written while waiting",
+			whileWaiting: writeNewer,
+			want:         map[*Controller]any{b: "b old"},
+		},
+		{
+			name:         "newer status queued",
+			whileWaiting: func(wq *WorkQueue) { wq.Push(res, a, "a new") },
+			want:         map[*Controller]any{a: "a new", b: "b old"},
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			wq := &WorkQueue{cache: map[lockResource]cacheEntry{}}
+			wq.Push(res, a, "a old")
+			wq.Push(res, b, "b old")
+			e := wq.Pop(sets.New[lockResource]())
+			wq.Delete(res)
+			if tt.beforeRetry != nil {
+				tt.beforeRetry(wq)
+			}
+			wq.awaitRetry(&e)
+			if tt.whileWaiting != nil {
+				tt.whileWaiting(wq)
+			}
+
+			wq.requeue(&e)
+			g.Expect(wq.Pop(sets.New[lockResource]()).perControllerStatus).To(Equal(tt.want))
+			g.Expect(wq.Length()).To(Equal(0))
+			g.Expect(wq.retrying).To(BeEmpty())
+		})
+	}
 }
 
 // TestWorkerPoolSkipsStaleGeneration verifies the guard that stops a status computed for an old
