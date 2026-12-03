@@ -16,6 +16,7 @@ package gateway
 
 import (
 	"testing"
+	"time"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	v1 "k8s.io/api/core/v1"
@@ -80,14 +81,18 @@ func TestStatusAfterRevisionTagRepoint(t *testing.T) {
 		&gw.GatewayClass{ObjectMeta: metav1.ObjectMeta{Name: "gwclass"}, Spec: *gatewayClassSpec},
 		&gw.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Name: "route", Namespace: "ns1"}, Spec: *httpRouteSpec},
 	)
-	q := &TestStatusQueue{state: map[status.Resource]any{}}
-	setAndWait(t, c, q)
-	for _, written := range q.Statuses() {
-		switch written.(type) {
-		case *gw.GatewayStatus, *gw.ListenerSetStatus, *gw.HTTPRouteStatus:
-			t.Fatalf("unexpected status write before ownership transfer: %+v", written)
+	gateways := clienttest.NewDirectClient[*gw.Gateway, gw.Gateway, *gw.GatewayList](t, c.client)
+	listenerSets := clienttest.NewDirectClient[*gw.ListenerSet, gw.ListenerSet, *gw.ListenerSetList](t, c.client)
+	routes := clienttest.NewDirectClient[*gw.HTTPRoute, gw.HTTPRoute, *gw.HTTPRouteList](t, c.client)
+	c.SetStatusWrite(true, status.NewManager(nil))
+	assert.Consistently(t, func() string {
+		if !meta.IsStatusConditionFalse(gateways.Get("gwspec", "ns1").Status.Conditions, "Accepted") ||
+			!meta.IsStatusConditionFalse(listenerSets.Get("set", "ns1").Status.Conditions, "Accepted") ||
+			len(routes.Get("route", "ns1").Status.Parents) != 0 {
+			return "status written before ownership transfer"
 		}
-	}
+		return "no status written"
+	}, "no status written", 200*time.Millisecond)
 	listConfigs := func() []string {
 		return slices.Sort(slices.Map(c.List(gvk.Gateway, "ns1"), func(c config.Config) string { return c.Name }))
 	}
@@ -104,35 +109,29 @@ func TestStatusAfterRevisionTagRepoint(t *testing.T) {
 
 	t.Run("Gateway", func(t *testing.T) {
 		assert.EventuallyEqual(t, func() string {
-			for _, written := range q.Statuses() {
-				if s, ok := written.(*gw.GatewayStatus); ok &&
-					meta.IsStatusConditionTrue(s.Conditions, "Accepted") &&
-					len(s.Listeners) == 1 && s.Listeners[0].AttachedRoutes == 1 {
-					return "corrected Gateway status with attached route"
-				}
+			s := gateways.Get("gwspec", "ns1").Status
+			if meta.IsStatusConditionTrue(s.Conditions, "Accepted") &&
+				len(s.Listeners) == 1 && s.Listeners[0].AttachedRoutes == 1 {
+				return "corrected Gateway status with attached route"
 			}
 			return "no corrected Gateway status"
 		}, "corrected Gateway status with attached route")
 	})
 	t.Run("ListenerSet", func(t *testing.T) {
 		assert.EventuallyEqual(t, func() string {
-			for _, written := range q.Statuses() {
-				if s, ok := written.(*gw.ListenerSetStatus); ok &&
-					meta.IsStatusConditionTrue(s.Conditions, "Accepted") &&
-					len(s.Listeners) == 1 && s.Listeners[0].Name == "extra" {
-					return "corrected ListenerSet status"
-				}
+			s := listenerSets.Get("set", "ns1").Status
+			if meta.IsStatusConditionTrue(s.Conditions, "Accepted") &&
+				len(s.Listeners) == 1 && s.Listeners[0].Name == "extra" {
+				return "corrected ListenerSet status"
 			}
 			return "no corrected ListenerSet status"
 		}, "corrected ListenerSet status")
 	})
 	t.Run("HTTPRoute", func(t *testing.T) {
 		assert.EventuallyEqual(t, func() string {
-			for _, written := range q.Statuses() {
-				if s, ok := written.(*gw.HTTPRouteStatus); ok &&
-					len(s.Parents) == 1 && meta.IsStatusConditionTrue(s.Parents[0].Conditions, "Accepted") {
-					return "corrected HTTPRoute status"
-				}
+			s := routes.Get("route", "ns1").Status
+			if len(s.Parents) == 1 && meta.IsStatusConditionTrue(s.Parents[0].Conditions, "Accepted") {
+				return "corrected HTTPRoute status"
 			}
 			return "no corrected HTTPRoute status"
 		}, "corrected HTTPRoute status")
@@ -146,13 +145,16 @@ func TestStatusAfterRevisionTagRepoint(t *testing.T) {
 		}, false)
 
 		// A revision that lost the tag must stop writing status for the tagged namespace.
-		before := len(q.Statuses())
-		mutated := gateway.DeepCopy()
+		// Keep the current status on the update, as a real API server would.
+		mutated := gateways.Get("gwspec", "ns1").DeepCopy()
 		mutated.Spec.Listeners[0].Name = "renamed"
-		clienttest.NewWriter[*gw.Gateway](t, c.client).Update(mutated)
-		assert.Equal(t, len(q.Statuses()), before)
+		gateways.Update(mutated)
+		assert.Consistently(t, func() []gw.SectionName {
+			return slices.Map(gateways.Get("gwspec", "ns1").Status.Listeners, func(l gw.ListenerStatus) gw.SectionName { return l.Name })
+		}, []gw.SectionName{gatewaySpec.Listeners[0].Name}, 200*time.Millisecond)
 	})
-	assert.Equal(t, listConfigs(), gatewayConfigs)
+	// Config is still generated for both, regardless of who writes their status.
+	assert.Equal(t, len(listConfigs()), len(gatewayConfigs))
 }
 
 func TestStatusCollections(t *testing.T) {

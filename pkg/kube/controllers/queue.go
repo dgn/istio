@@ -16,6 +16,7 @@ package controllers
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
 	"go.uber.org/atomic"
@@ -35,6 +36,7 @@ type Queue struct {
 	initialSync *atomic.Bool
 	name        string
 	maxAttempts int
+	workers     int
 	workFn      func(key any) error
 	closed      chan struct{}
 	log         *istiolog.Scope
@@ -58,6 +60,14 @@ func WithRateLimiter(r workqueue.TypedRateLimiter[any]) func(q *Queue) {
 func WithMaxAttempts(n int) func(q *Queue) {
 	return func(q *Queue) {
 		q.maxAttempts = n
+	}
+}
+
+// WithWorkers sets how many items are processed concurrently. An item is never processed concurrently with itself.
+// With more than one worker, HasSynced may report true while items added prior to Run are still being processed.
+func WithWorkers(n int) func(q *Queue) {
+	return func(q *Queue) {
+		q.workers = n
 	}
 }
 
@@ -126,10 +136,18 @@ func (q Queue) Run(stop <-chan struct{}) {
 	defer q.queue.ShutDown()
 	q.log.Infof("starting")
 	q.queue.Add(defaultSyncSignal)
+	var wg sync.WaitGroup
+	for range max(q.workers, 1) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// Process updates until we return false, which indicates the queue is terminated
+			for q.processNextItem() {
+			}
+		}()
+	}
 	go func() {
-		// Process updates until we return false, which indicates the queue is terminated
-		for q.processNextItem() {
-		}
+		wg.Wait()
 		close(q.closed)
 	}()
 	select {

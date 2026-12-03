@@ -15,6 +15,7 @@
 package controllers
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -41,4 +42,44 @@ func TestQueue(t *testing.T) {
 	assert.NoError(t, q.WaitForClose(time.Second))
 	// event 2 is guaranteed to happen from WaitForClose
 	assert.Equal(t, handles.Load(), 2)
+}
+
+func TestQueueWorkers(t *testing.T) {
+	cases := []struct {
+		name    string
+		workers int
+		want    int32
+	}{
+		{"default", 0, 1},
+		{"multiple", 3, 3},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			running, peak := atomic.NewInt32(0), atomic.NewInt32(0)
+			release := make(chan struct{})
+			q := NewQueue("test",
+				WithWorkers(tt.workers),
+				WithReconciler(func(key types.NamespacedName) error {
+					n := running.Inc()
+					for {
+						if p := peak.Load(); n <= p || peak.CompareAndSwap(p, n) {
+							break
+						}
+					}
+					<-release
+					running.Dec()
+					return nil
+				}))
+			for i := range 5 {
+				q.Add(types.NamespacedName{Name: fmt.Sprint(i)})
+			}
+			stop := make(chan struct{})
+			go q.Run(stop)
+			assert.EventuallyEqual(t, peak.Load, tt.want)
+			assert.Consistently(t, peak.Load, tt.want, 50*time.Millisecond)
+			close(release)
+			close(stop)
+			assert.NoError(t, q.WaitForClose(time.Second))
+		})
+	}
 }

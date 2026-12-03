@@ -28,8 +28,8 @@ import (
 	securityclient "istio.io/client-go/pkg/apis/security/v1"
 	"istio.io/istio/pilot/pkg/features"
 	"istio.io/istio/pilot/pkg/model"
-	"istio.io/istio/pilot/pkg/serviceregistry/ambient/statusqueue"
 	labelutil "istio.io/istio/pilot/pkg/serviceregistry/util/label"
+	"istio.io/istio/pilot/pkg/status/statusqueue"
 	"istio.io/istio/pkg/cluster"
 	"istio.io/istio/pkg/config/constants"
 	"istio.io/istio/pkg/config/schema/kind"
@@ -175,7 +175,7 @@ func (a *index) buildGlobalCollections(
 			localCluster.Namespaces(),
 			opts,
 		)
-		statusQueue := statusqueue.NewQueue(options.StatusNotifier)
+		statusQueue := statusqueue.NewQueue("ambient status", options.StatusNotifier, 1)
 		statusqueue.Register(statusQueue, "istio-ambient-service", LocalWorkloadServices,
 			func(info *model.ServiceInfo) (kclient.Patcher, map[string]model.Condition) {
 				// Since we have 1 collection for multiple types, we need to split these out

@@ -28,7 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"istio.io/istio/pilot/pkg/model"
-	"istio.io/istio/pilot/pkg/serviceregistry/ambient/statusqueue"
+	"istio.io/istio/pilot/pkg/status/statusqueue"
 	"istio.io/istio/pkg/activenotifier"
 	"istio.io/istio/pkg/config"
 	"istio.io/istio/pkg/config/schema/gvr"
@@ -62,7 +62,7 @@ func (s serviceStatus) GetConditions(_currentConditions map[string]model.Conditi
 }
 
 func TestQueue(t *testing.T) {
-	q := statusqueue.NewQueue(activenotifier.New(true))
+	q := statusqueue.NewQueue("test", activenotifier.New(true), 1)
 	c := kube.NewFakeClient()
 	svc := kclient.New[*v1.Service](c)
 	stop := test.NewStop(t)
@@ -143,7 +143,7 @@ func TestQueueLeaderElection(t *testing.T) {
 	stop := test.NewStop(t)
 	opts := krt.NewOptionsBuilder(stop, "", krt.GlobalDebugHandler)
 	notifier := activenotifier.New(false)
-	q := statusqueue.NewQueue(notifier)
+	q := statusqueue.NewQueue("test", notifier, 1)
 	c := kube.NewFakeClient()
 	svc := kclient.New[*v1.Service](c)
 	svcs := krt.WrapClient[*v1.Service](svc, opts.WithName("Services")...)
@@ -254,7 +254,7 @@ func (p *FailingPatcher) ApplyStatus(name, namespace string, pt types.PatchType,
 }
 
 func TestQueueApplyStatusNotFound(t *testing.T) {
-	q := statusqueue.NewQueue(activenotifier.New(true))
+	q := statusqueue.NewQueue("test", activenotifier.New(true), 1)
 	c := kube.NewFakeClient()
 	svc := kclient.New[*v1.Service](c)
 	stop := test.NewStop(t)

@@ -29,7 +29,7 @@ import (
 	securityclient "istio.io/client-go/pkg/apis/security/v1"
 	"istio.io/istio/pilot/pkg/features"
 	"istio.io/istio/pilot/pkg/model"
-	"istio.io/istio/pilot/pkg/serviceregistry/ambient/statusqueue"
+	"istio.io/istio/pilot/pkg/status/statusqueue"
 	"istio.io/istio/pkg/activenotifier"
 	"istio.io/istio/pkg/cluster"
 	"istio.io/istio/pkg/config"
@@ -276,7 +276,7 @@ func New(options Options) Index {
 			Namespaces,
 			opts,
 		)
-		statusQueue := statusqueue.NewQueue(options.StatusNotifier)
+		statusQueue := statusqueue.NewQueue("ambient status", options.StatusNotifier, 1)
 		statusqueue.Register(statusQueue, "istio-ambient-service", WorkloadServices,
 			func(info *model.ServiceInfo) (kclient.Patcher, map[string]model.Condition) {
 				// Since we have 1 collection for multiple types, we need to split these out

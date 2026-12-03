@@ -166,7 +166,7 @@ func NewAgwController(
 		cluster:        options.ClusterID,
 		revision:       options.Revision,
 		istioNamespace: options.SystemNamespace,
-		status:         status.NewStatusCollections(tw, stop),
+		status:         status.NewStatusCollections("agentgateway status", tw, stop),
 		tagWatcher:     krt.NewRecomputeProtected(tw, false, opts.WithName("tagWatcher")...),
 		waitForCRD:     waitForCRD,
 		gatewayContext: krt.NewRecomputeProtected(atomic.NewPointer[gatewaycommon.GatewayContext](nil), false, opts.WithName("gatewayContext")...),
@@ -618,27 +618,26 @@ func (c *Controller) List(typ config.GroupVersionKind, namespace string) []confi
 
 func (c *Controller) SetStatusWrite(enabled bool, statusManager *status.Manager) {
 	if enabled && features.EnableGatewayAPIStatus && statusManager != nil {
-		var q status.Queue = statusManager.CreateGenericController(updateStatus)
-		c.status.SetQueue(q)
+		c.status.SetWriter(c.client, mergeStatus)
 	} else {
 		c.status.UnsetQueue()
 	}
 }
 
-func updateStatus(s status.Manipulator, desired any) {
-	live, liveOK := s.Unwrap().(*gatewayv1.PolicyStatus)
+func mergeStatus(live, desired any) any {
+	l, liveOK := live.(*gatewayv1.PolicyStatus)
 	wanted, desiredOK := desired.(*gatewayv1.PolicyStatus)
-	if liveOK && desiredOK && live != nil && wanted != nil {
+	if liveOK && desiredOK && l != nil && wanted != nil {
 		// The desired status can contain stale entries from other controllers. Merge
 		// only our entries onto the current status at write time.
 		merged := wanted.DeepCopy()
 		ours := slices.Filter(merged.Ancestors, func(a gatewayv1.PolicyAncestorStatus) bool {
 			return a.ControllerName == constants.ManagedAgentgatewayController
 		})
-		merged.Ancestors = btlsMergeAncestors(constants.ManagedAgentgatewayController, live.Ancestors, ours)
-		desired = merged
+		merged.Ancestors = btlsMergeAncestors(constants.ManagedAgentgatewayController, l.Ancestors, ours)
+		return merged
 	}
-	s.SetInner(desired)
+	return desired
 }
 
 // Reconcile is called each time the `gatewayContext` may change. We use this to mark it as updated.

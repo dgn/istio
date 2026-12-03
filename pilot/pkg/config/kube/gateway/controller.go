@@ -182,7 +182,7 @@ func NewController(
 		client:         kc,
 		cluster:        options.ClusterID,
 		revision:       options.Revision,
-		status:         status.NewStatusCollections(tw, stop),
+		status:         status.NewStatusCollections("gateway status", tw, stop),
 		tagWatcher:     krt.NewRecomputeProtected(tw, false, opts.WithName("tagWatcher")...),
 		waitForCRD:     waitForCRD,
 		gatewayContext: krt.NewRecomputeProtected(atomic.NewPointer[gatewaycommon.GatewayContext](nil), false, opts.WithName("gatewayContext")...),
@@ -538,10 +538,7 @@ func (c *Controller) List(typ config.GroupVersionKind, namespace string) []confi
 
 func (c *Controller) SetStatusWrite(enabled bool, statusManager *status.Manager) {
 	if enabled && features.EnableGatewayAPIStatus && statusManager != nil {
-		var q status.Queue = statusManager.CreateGenericController(func(status status.Manipulator, context any) {
-			status.SetInner(mergeLivePolicyStatus(status.Unwrap(), context))
-		})
-		c.status.SetQueue(q)
+		c.status.SetWriter(c.client, mergeLivePolicyStatus)
 	} else {
 		c.status.UnsetQueue()
 	}
