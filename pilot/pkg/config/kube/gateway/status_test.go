@@ -84,7 +84,7 @@ func TestStatusAfterRevisionTagRepoint(t *testing.T) {
 	gateways := clienttest.NewDirectClient[*gw.Gateway, gw.Gateway, *gw.GatewayList](t, c.client)
 	listenerSets := clienttest.NewDirectClient[*gw.ListenerSet, gw.ListenerSet, *gw.ListenerSetList](t, c.client)
 	routes := clienttest.NewDirectClient[*gw.HTTPRoute, gw.HTTPRoute, *gw.HTTPRouteList](t, c.client)
-	c.SetStatusWrite(true, status.NewManager(nil))
+	c.SetStatusWrite(true)
 	assert.Consistently(t, func() string {
 		if !meta.IsStatusConditionFalse(gateways.Get("gwspec", "ns1").Status.Conditions, "Accepted") ||
 			!meta.IsStatusConditionFalse(listenerSets.Get("set", "ns1").Status.Conditions, "Accepted") ||

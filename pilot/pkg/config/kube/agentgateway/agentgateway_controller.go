@@ -616,8 +616,8 @@ func (c *Controller) List(typ config.GroupVersionKind, namespace string) []confi
 	return nil
 }
 
-func (c *Controller) SetStatusWrite(enabled bool, statusManager *status.Manager) {
-	if enabled && features.EnableGatewayAPIStatus && statusManager != nil {
+func (c *Controller) SetStatusWrite(enabled bool) {
+	if enabled && features.EnableGatewayAPIStatus {
 		c.status.SetWriter(c.client, mergeStatus)
 	} else {
 		c.status.UnsetQueue()

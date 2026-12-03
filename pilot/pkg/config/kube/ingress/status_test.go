@@ -24,7 +24,6 @@ import (
 
 	"istio.io/api/annotation"
 	kubecontroller "istio.io/istio/pilot/pkg/serviceregistry/kube/controller"
-	"istio.io/istio/pilot/pkg/status"
 	"istio.io/istio/pkg/config/mesh"
 	"istio.io/istio/pkg/config/mesh/meshwatcher"
 	"istio.io/istio/pkg/kube"
@@ -129,7 +128,7 @@ func TestStatusController(t *testing.T) {
 	ing := clienttest.NewDirectClient[*knetworking.Ingress, knetworking.Ingress, *knetworking.IngressList](t, client)
 	svc := clienttest.NewWriter[*corev1.Service](t, client)
 	ingc := clienttest.NewWriter[*knetworking.IngressClass](t, client)
-	controller.SetStatusWrite(true, status.NewManager(nil))
+	controller.SetStatusWrite(true)
 
 	ing.Create(&knetworking.Ingress{
 		ObjectMeta: metav1.ObjectMeta{

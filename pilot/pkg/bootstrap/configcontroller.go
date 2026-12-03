@@ -118,11 +118,11 @@ func (s *Server) initConfigController(args *PilotArgs) error {
 				NewLeaderElection(args.Namespace, args.PodName, leaderelection.IngressController, args.Revision, s.kubeClient).
 				AddRunFunction(func(leaderStop <-chan struct{}) {
 					log.Infof("Starting ingress status writer")
-					ic.SetStatusWrite(true, s.statusManager)
+					ic.SetStatusWrite((features.EnableGatewayAPI && features.EnableGatewayAPIStatus) || features.EnableAnalysis)
 
 					<-leaderStop
 					log.Infof("Stopping ingress status writer")
-					ic.SetStatusWrite(false, nil)
+					ic.SetStatusWrite(false)
 				}).
 				Run(stop)
 			return nil
@@ -188,9 +188,6 @@ func (s *Server) initK8SConfigStore(args *PilotArgs) error {
 		})
 	})
 	if features.EnableGatewayAPI {
-		if s.statusManager == nil && features.EnableGatewayAPIStatus {
-			s.initStatusManager(args)
-		}
 		args.RegistryOptions.KubeOptions.KrtDebugger = args.KrtDebugger
 		gwc := gateway.NewController(s.kubeClient, s.kubeClient.CrdWatcher().WaitForCRD, args.RegistryOptions.KubeOptions, s.XDSServer)
 		s.environment.GatewayAPIController = gwc
@@ -227,9 +224,9 @@ func (s *Server) initK8SConfigStore(args *PilotArgs) error {
 					log.Infof("waiting for gateway status writer activation")
 					<-activatePerRevisionStatusWriterCh
 					log.Infof("Starting gateway status writer for revision: %s", args.Revision)
-					gwc.SetStatusWrite(true, s.statusManager)
+					gwc.SetStatusWrite(true)
 					if agwc != nil {
-						agwc.SetStatusWrite(true, s.statusManager)
+						agwc.SetStatusWrite(true)
 					}
 
 					// Trigger a push so we can recompute status
@@ -239,9 +236,9 @@ func (s *Server) initK8SConfigStore(args *PilotArgs) error {
 					})
 					<-leaderStop
 					log.Infof("Stopping gateway status writer")
-					gwc.SetStatusWrite(false, nil)
+					gwc.SetStatusWrite(false)
 					if agwc != nil {
-						agwc.SetStatusWrite(false, nil)
+						agwc.SetStatusWrite(false)
 					}
 				}).
 				Run(stop)

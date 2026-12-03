@@ -213,8 +213,8 @@ func NewController(
 	return c
 }
 
-func (c *Controller) SetStatusWrite(enabled bool, statusManager *status.Manager) {
-	if enabled && statusManager != nil {
+func (c *Controller) SetStatusWrite(enabled bool) {
+	if enabled {
 		c.status.SetWriter(c.client, nil)
 	} else {
 		c.status.UnsetQueue()
