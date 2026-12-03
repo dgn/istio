@@ -64,9 +64,19 @@ func NewManager(store model.ConfigStore) *Manager {
 		}
 		return current
 	}
+	workers := NewWorkerPool(writeFunc, retrieveFunc, uint(features.StatusMaxWorkers))
+	if c, ok := store.(model.ConfigStoreController); ok {
+		// Status for a resource the store has not observed yet waits for it.
+		for _, s := range c.Schemas().All() {
+			gvr := s.GroupVersionResource()
+			c.RegisterEventHandler(s.GroupVersionKind(), func(_, cfg config.Config, event model.Event) {
+				workers.Observed(gvr, cfg.Namespace, cfg.Name, event == model.EventDelete)
+			})
+		}
+	}
 	return &Manager{
 		store:   store,
-		workers: NewWorkerPool(writeFunc, retrieveFunc, uint(features.StatusMaxWorkers)),
+		workers: workers,
 	}
 }
 

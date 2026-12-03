@@ -16,6 +16,7 @@ package status
 
 import (
 	"context"
+	"reflect"
 	"strconv"
 	"sync"
 
@@ -42,6 +43,8 @@ type WorkerQueue interface {
 	Run(ctx context.Context)
 	// Delete a task
 	Delete(target Resource)
+	// Observed is called when the store observed a change to a resource, so tasks waiting for it can run.
+	Observed(gvr schema.GroupVersionResource, namespace, name string, deleted bool)
 }
 
 type cacheEntry struct {
@@ -72,6 +75,8 @@ type WorkQueue struct {
 	lock sync.Mutex
 	// for each task, a cacheEntry which can be updated before the task is run so that execution will have latest values
 	cache map[lockResource]cacheEntry
+	// parked holds tasks for resources the store has not observed yet. They run once it does.
+	parked map[lockResource]cacheEntry
 
 	OnPush func()
 }
@@ -92,14 +97,61 @@ func (wq *WorkQueue) Push(target Resource, ctl *Controller, progress any) {
 		}
 		wq.tasks = append(wq.tasks, key)
 	}
+	if p, ok := wq.parked[key]; ok {
+		wq.merge(key, p)
+		delete(wq.parked, key)
+	}
 	wq.lock.Unlock()
 	if wq.OnPush != nil {
 		wq.OnPush()
 	}
 }
 
+// merge adds the status of e to the queued task for key, unless a controller pushed newer status. Requires lock.
+func (wq *WorkQueue) merge(key lockResource, e cacheEntry) {
+	item := wq.cache[key]
+	for ctl, progress := range e.perControllerStatus {
+		if _, f := item.perControllerStatus[ctl]; !f {
+			item.perControllerStatus[ctl] = progress
+		}
+	}
+	wq.cache[key] = item
+}
+
+func (wq *WorkQueue) park(e cacheEntry) {
+	wq.lock.Lock()
+	defer wq.lock.Unlock()
+	key := convert(e.cacheResource)
+	if _, inqueue := wq.cache[key]; inqueue {
+		// Status was pushed while e was being worked on, so run e along with it.
+		wq.merge(key, e)
+		return
+	}
+	if wq.parked == nil {
+		wq.parked = map[lockResource]cacheEntry{}
+	}
+	wq.parked[key] = e
+}
+
+// unpark queues the parked task for key, if any. On deletion, it is dropped instead.
+func (wq *WorkQueue) unpark(key lockResource, deleted bool) bool {
+	wq.lock.Lock()
+	defer wq.lock.Unlock()
+	e, ok := wq.parked[key]
+	if !ok {
+		return false
+	}
+	delete(wq.parked, key)
+	if deleted {
+		return false
+	}
+	wq.cache[key] = e
+	wq.tasks = append(wq.tasks, key)
+	return true
+}
+
 // Pop returns the first item in the queue not in exclusion, along with it's latest progress
-func (wq *WorkQueue) Pop(exclusion sets.Set[lockResource]) (target Resource, progress map[*Controller]any) {
+func (wq *WorkQueue) Pop(exclusion sets.Set[lockResource]) cacheEntry {
 	wq.lock.Lock()
 	defer wq.lock.Unlock()
 	for i := 0; i < len(wq.tasks); i++ {
@@ -108,12 +160,12 @@ func (wq *WorkQueue) Pop(exclusion sets.Set[lockResource]) (target Resource, pro
 			t, ok := wq.cache[wq.tasks[i]]
 			wq.tasks = append(wq.tasks[:i], wq.tasks[i+1:]...)
 			if !ok {
-				return Resource{}, nil
+				return cacheEntry{}
 			}
-			return t.cacheResource, t.perControllerStatus
+			return t
 		}
 	}
-	return Resource{}, nil
+	return cacheEntry{}
 }
 
 func (wq *WorkQueue) Length() int {
@@ -167,6 +219,12 @@ func (wp *WorkerPool) Push(target Resource, controller *Controller, context any)
 	wp.maybeAddWorker()
 }
 
+func (wp *WorkerPool) Observed(gvr schema.GroupVersionResource, namespace, name string, deleted bool) {
+	if wp.q.unpark(lockResource{GroupVersionResource: gvr, Namespace: namespace, Name: name}, deleted) {
+		wp.maybeAddWorker()
+	}
+}
+
 func (wp *WorkerPool) Run(ctx context.Context) {
 	context.AfterFunc(ctx, func() {
 		wp.lock.Lock()
@@ -194,7 +252,8 @@ func (wp *WorkerPool) maybeAddWorker() {
 				return
 			}
 
-			target, perControllerWork := wp.q.Pop(wp.currentlyWorking)
+			entry := wp.q.Pop(wp.currentlyWorking)
+			target, perControllerWork := entry.cacheResource, entry.perControllerStatus
 
 			if target == (Resource{}) {
 				// could have been deleted, or could be no items in queue not currently worked on
@@ -206,6 +265,17 @@ func (wp *WorkerPool) maybeAddWorker() {
 			wp.lock.Unlock()
 			// work should be done without holding the lock
 			cfg := wp.get(target)
+			// Status is cleared when a resource is deleted, possibly after the store observed the deletion. Writing empty
+			// status onto a resource the store does not have is a no-op either way, so do not wait for it.
+			if storeIsBehind(cfg, target) && !(cfg == nil && allEmpty(perControllerWork)) {
+				// Nothing else would push this status again, so wait for the store to observe the resource.
+				wp.q.park(entry)
+				// The store may have observed it after we read it, but before we parked.
+				if !storeIsBehind(wp.get(target), target) {
+					wp.q.unpark(convert(target), false)
+				}
+				cfg = nil
+			}
 			if cfg != nil {
 				// Check that generation matches
 				if strconv.FormatInt(cfg.Generation, 10) == target.Generation {
@@ -224,6 +294,29 @@ func (wp *WorkerPool) maybeAddWorker() {
 			wp.lock.Unlock()
 		}
 	}()
+}
+
+// storeIsBehind returns true if the store has not observed the generation of target yet. If it observed a newer
+// generation, whoever pushed target will push again once it observes it as well.
+func storeIsBehind(cfg *config.Config, target Resource) bool {
+	if cfg == nil {
+		return true
+	}
+	gen, err := strconv.ParseInt(target.Generation, 10, 64)
+	return err == nil && cfg.Generation < gen
+}
+
+func allEmpty(perControllerStatus map[*Controller]any) bool {
+	for _, status := range perControllerStatus {
+		v := reflect.ValueOf(status)
+		for v.Kind() == reflect.Pointer && !v.IsNil() {
+			v = v.Elem()
+		}
+		if v.IsValid() && !v.IsZero() {
+			return false
+		}
+	}
+	return true
 }
 
 // Manipulator gives controllers an opportunity to manipulate the status of an object.

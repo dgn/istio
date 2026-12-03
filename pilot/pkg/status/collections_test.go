@@ -21,7 +21,14 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	"istio.io/istio/pilot/pkg/config/memory"
+	"istio.io/istio/pkg/config"
+	"istio.io/istio/pkg/config/schema/collection"
+	"istio.io/istio/pkg/config/schema/collections"
+	"istio.io/istio/pkg/config/schema/gvk"
+	"istio.io/istio/pkg/config/schema/gvr"
 	"istio.io/istio/pkg/kube/krt"
 	"istio.io/istio/pkg/revisions"
 	"istio.io/istio/pkg/test"
@@ -110,4 +117,42 @@ func (q *replayStatusQueue) values() []string {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return append([]string(nil), q.writes...)
+}
+
+func TestManagerWaitsForStore(t *testing.T) {
+	stop := test.NewStop(t)
+	store := memory.NewController(collection.SchemasFor(collections.HTTPRoute), true)
+	go store.Run(stop)
+	mgr := NewManager(store)
+	mgr.Start(stop)
+	ctl := mgr.CreateGenericController(func(s Manipulator, context any) {
+		s.SetInner(context)
+	})
+
+	desired := &gatewayv1.HTTPRouteStatus{RouteStatus: gatewayv1.RouteStatus{Parents: []gatewayv1.RouteParentStatus{{
+		ParentRef:      gatewayv1.ParentReference{Name: "gateway"},
+		ControllerName: "istio.io/test",
+	}}}}
+	ctl.EnqueueStatusUpdateResource(desired, Resource{
+		GroupVersionResource: gvr.HTTPRoute,
+		Namespace:            "test",
+		Name:                 "route",
+		Generation:           "1",
+	})
+	// Only create the route once the status waits for it, so it is written in response to the store's event.
+	wq := &mgr.workers.(*WorkerPool).q
+	assert.EventuallyEqual(t, func() int {
+		wq.lock.Lock()
+		defer wq.lock.Unlock()
+		return len(wq.parked)
+	}, 1)
+	_, err := store.Create(config.Config{
+		Meta: config.Meta{GroupVersionKind: gvk.HTTPRoute, Namespace: "test", Name: "route", Generation: 1},
+		Spec: &gatewayv1.HTTPRouteSpec{},
+	})
+	assert.NoError(t, err)
+
+	assert.EventuallyEqual(t, func() any {
+		return store.Get(gvk.HTTPRoute, "route", "test").Status
+	}, any(desired))
 }

@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"istio.io/istio/pkg/config"
+	"istio.io/istio/pkg/ptr"
 	"istio.io/istio/pkg/test"
 	"istio.io/istio/pkg/util/sets"
 )
@@ -164,9 +165,9 @@ func TestWorkQueuePushUpdatesGeneration(t *testing.T) {
 	gen2.Generation = "2"
 	wq.Push(gen2, ctl, "status for generation 2")
 
-	target, progress := wq.Pop(sets.New[lockResource]())
-	g.Expect(target.Generation).To(Equal("2"))
-	g.Expect(progress[ctl]).To(Equal("status for generation 2"))
+	e := wq.Pop(sets.New[lockResource]())
+	g.Expect(e.cacheResource.Generation).To(Equal("2"))
+	g.Expect(e.perControllerStatus[ctl]).To(Equal("status for generation 2"))
 }
 
 // TestWorkerPoolSkipsStaleGeneration verifies the guard that stops a status computed for an old
@@ -195,4 +196,134 @@ func TestWorkerPoolSkipsStaleGeneration(t *testing.T) {
 	workers.Push(stale, c, nil)
 
 	g.Consistently(wrote, 100*time.Millisecond).ShouldNot(Receive())
+}
+
+func TestWorkerPoolWaitsForStore(t *testing.T) {
+	gen := func(g int64) *config.Config {
+		return &config.Config{Meta: config.Meta{Generation: g}}
+	}
+	cases := []struct {
+		name string
+		// store returns the object for each lookup; the last one is repeated
+		store []*config.Config
+		// observe calls Observed with the given deleted flags, once the update is parked
+		observe    []bool
+		clear      bool
+		wantWrite  bool
+		wantParked int
+	}{
+		{"not found, then observed", []*config.Config{nil, nil, gen(2)}, []bool{false}, false, true, 0},
+		{"older generation, then observed", []*config.Config{gen(1), gen(1), gen(2)}, []bool{false}, false, true, 0},
+		{"observed before parking", []*config.Config{nil, gen(2)}, nil, false, true, 0},
+		{"never observed", []*config.Config{nil, nil, gen(2)}, nil, false, false, 1},
+		{"deleted", []*config.Config{nil, nil, gen(2)}, []bool{true, false}, false, false, 0},
+		{"clear for a deleted resource", []*config.Config{nil}, nil, true, false, 0},
+		{"clear for an older generation", []*config.Config{gen(1), gen(1), gen(2)}, []bool{false}, true, true, 0},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			written := make(chan *config.Config, 1)
+			var gets atomic.Int32
+			mgr := NewManager(nil)
+			c := mgr.CreateIstioStatusController(func(status Manipulator, context any) {})
+			wq := NewWorkerPool(func(c *config.Config) {
+				written <- c
+			}, func(_ Resource) *config.Config {
+				n := int(gets.Add(1))
+				return tt.store[min(n, len(tt.store))-1]
+			}, 10)
+			wp := wq.(*WorkerPool)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			wp.Run(ctx)
+			parked := func() int {
+				wp.q.lock.Lock()
+				defer wp.q.lock.Unlock()
+				return len(wp.q.parked)
+			}
+
+			res := Resource{
+				GroupVersionResource: schema.GroupVersionResource{Group: "r1", Version: "r1"},
+				Namespace:            "r1",
+				Name:                 "r1",
+				Generation:           "2",
+			}
+			status := ptr.Of("status")
+			if tt.clear {
+				status = ptr.Of("")
+			}
+			wp.Push(res, c, status)
+			for i, deleted := range tt.observe {
+				if i == 0 {
+					g.Eventually(parked).Should(Equal(1))
+				}
+				wp.Observed(res.GroupVersionResource, res.Namespace, res.Name, deleted)
+			}
+
+			if tt.wantWrite {
+				g.Eventually(written).Should(Receive(HaveField("Generation", int64(2))))
+			} else {
+				g.Consistently(written, 100*time.Millisecond).ShouldNot(Receive())
+			}
+			g.Expect(parked()).To(Equal(tt.wantParked))
+		})
+	}
+}
+
+func TestWorkQueuePark(t *testing.T) {
+	res := Resource{
+		GroupVersionResource: schema.GroupVersionResource{Group: "r1", Version: "r1"},
+		Namespace:            "r1",
+		Name:                 "r1",
+	}
+	a, b := &Controller{}, &Controller{}
+	parkedEntry := cacheEntry{cacheResource: res}
+	cases := []struct {
+		name string
+		run  func(wq *WorkQueue)
+		want map[*Controller]any
+	}{
+		{
+			name: "pushed while parked",
+			run: func(wq *WorkQueue) {
+				wq.park(parkedEntry)
+				wq.Push(res, a, "a new")
+			},
+			want: map[*Controller]any{a: "a new", b: "b old"},
+		},
+		{
+			name: "pushed while being worked on",
+			run: func(wq *WorkQueue) {
+				wq.Push(res, a, "a new")
+				wq.park(parkedEntry)
+			},
+			want: map[*Controller]any{a: "a new", b: "b old"},
+		},
+		{
+			name: "observed",
+			run: func(wq *WorkQueue) {
+				wq.park(parkedEntry)
+				wq.unpark(convert(res), false)
+			},
+			want: map[*Controller]any{a: "a old", b: "b old"},
+		},
+		{
+			name: "deleted",
+			run: func(wq *WorkQueue) {
+				wq.park(parkedEntry)
+				wq.unpark(convert(res), true)
+			},
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			wq := &WorkQueue{cache: map[lockResource]cacheEntry{}}
+			parkedEntry.perControllerStatus = map[*Controller]any{a: "a old", b: "b old"}
+			tt.run(wq)
+			g.Expect(wq.Pop(sets.New[lockResource]()).perControllerStatus).To(Equal(tt.want))
+			g.Expect(wq.parked).To(BeEmpty())
+		})
+	}
 }
